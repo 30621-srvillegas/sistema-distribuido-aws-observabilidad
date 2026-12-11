@@ -151,8 +151,14 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+.env-*
+.env_*
+*.env
+*.env.*
+!/.env.example
 .envrc
-.venv
+.venv/
 env/
 venv/
 ENV/
@@ -187,11 +193,7 @@ dmypy.json
 cython_debug/
 
 # PyCharm
-#   JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#   be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#   and can be added to the global gitignore or merged into this file.  For a more nuclear
-#   option (not recommended) you can uncomment the following to ignore the entire idea folder.
-# .idea/
+.idea/
 
 # Abstra
 #   Abstra is an AI-powered process automation framework.
@@ -200,11 +202,7 @@ cython_debug/
 .abstra/
 
 # Visual Studio Code
-#   Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore that
-#   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
-#   and can be added to the global gitignore or merged into this file. However, if you prefer, you
-#   could uncomment the following to ignore the entire vscode folder
-# .vscode/
+.vscode/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 
@@ -221,3 +219,41 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Temporary and local editor files
+.vs/
+*.tmp
+*.temp
+*.swp
+*.swo
+*.bak
+*~
+.DS_Store
+Thumbs.db
+~$*
+
+# Private keys and local credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+id_rsa
+id_ed25519
+.aws/
+.ssh/
+.docker/config.json
+.netrc
+_netrc
+credentials
+credentials/
+credentials.*
+secrets/
+secrets.*
+
+# Local Grafana and Prometheus data
+/grafana/data/
+/prometheus/data/
+/grafana-data/
+/prometheus-data/
+grafana.db*
