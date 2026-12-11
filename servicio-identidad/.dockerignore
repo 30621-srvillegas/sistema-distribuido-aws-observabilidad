@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!.dockerignore
+!requirements.txt
+!app.py
+!auth.py
