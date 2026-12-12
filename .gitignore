@@ -257,3 +257,11 @@ secrets.*
 /grafana-data/
 /prometheus-data/
 grafana.db*
+
+# Local evidence and backups
+/Evidencias/
+/evidencias/
+/backups/
+/respaldos/
+*.dump
+*.backup

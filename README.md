@@ -1,184 +1,197 @@
 # Sistema Distribuido con Identidad JWT y Alertas Automáticas de Incidentes en AWS
 
-Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 8**, un simulador interactivo automatiza la demostración local del flujo JWT, los incidentes y la latencia. Grafana OSS aprovisiona el dashboard RED y las dos reglas de alerta; la entrega a Telegram se configura manualmente. El despliegue en AWS y la validación final siguen pendientes.
+## 1. Descripción del proyecto
 
-## Tecnologías seleccionadas
+Laboratorio académico que simula una fintech con un servicio de identidad y una API de pagos. El proyecto se ejecuta mediante Docker Compose en Amazon EC2 con Ubuntu Server y también puede reproducirse localmente. Prometheus recolecta las métricas, Grafana muestra el dashboard RED y evalúa los incidentes, y Telegram recibe las notificaciones de activación y recuperación.
 
-- **Python 3.11, Flask y Gunicorn** para ambos microservicios, con un worker por servicio.
-- **PyJWT con HS256** para la firma y validación de tokens y **Werkzeug** para los hashes de contraseñas.
-- **PostgreSQL 16 y Psycopg 3** para almacenar los datos con consultas parametrizadas.
-- **`prometheus-client`** para instrumentar y exponer métricas HTTP en ambos microservicios.
-- **Prometheus 3.17.0** para recolectar métricas HTTP y **Grafana OSS 13.4.0** para consultarlas con PromQL.
-- **Docker y Docker Compose** para ejecutar el sistema. El destino final será **Amazon EC2 con Ubuntu Server**.
-- **Git y GitHub** para el control de versiones.
+## 2. Objetivos y alcance
 
-## Arquitectura de la etapa 8
+- Autenticar cuentas de laboratorio con JWT y autorizar operaciones según el rol `admin` o `cliente`.
+- Mantener usuarios y pagos simulados en bases separadas, con permisos propios para cada servicio.
+- Observar la tasa de peticiones, los errores y la latencia; detectar incidentes de seguridad y operativos.
+- Reproducir un flujo normal, dos incidentes con recuperación y latencia elevada mediante un simulador interactivo.
 
-Los cinco contenedores se comunican por la red de Compose. Los puertos publicados solo son accesibles desde el host local.
+## 3. Arquitectura
 
-| Servicio | Puerto interno | Puerto publicado | Responsabilidad |
-| --- | --- | --- | --- |
-| `postgres` | `5432` | Sin publicar | Aloja las bases independientes de Identidad y Transacciones. |
-| `servicio-identidad` | `5000` | `127.0.0.1:5000` | Autentica y verifica JWT consultando `identidad_db`. |
-| `api-transacciones` | `5001` | `127.0.0.1:5001` | Valida JWT localmente y registra los pagos simulados en `transacciones_db`. |
-| `prometheus` | `9090` | `127.0.0.1:9090` | Recolecta `/metrics` y conserva el historial de series temporales. |
-| `grafana` | `3000` | `127.0.0.1:3000` | Visualiza el dashboard RED, permite consultas desde Explore y evalúa las reglas de alerta. |
+El despliegue utiliza **cinco contenedores** en una sola instancia Amazon EC2 con Ubuntu Server. Los contenedores se comunican por la red de Compose.
 
-| Base y tabla | Esquema | Permisos de aplicación |
+```mermaid
+flowchart LR
+    Admin["Administrador remoto"]
+    SG["Security Group: TCP 22 solo desde la IP del administrador"]
+    Telegram["Bot de Telegram y grupo privado"]
+
+    subgraph EC2["Amazon EC2 · Ubuntu Server"]
+        Cliente["Cliente o simulador del laboratorio en localhost"]
+        SSH["SSH: túneles a los puertos de loopback"]
+        subgraph Compose["Docker Compose · cinco contenedores"]
+            Identidad["servicio-identidad"]
+            API["api-transacciones<br/>Validación local del JWT"]
+            DB["postgres<br/>identidad_db y transacciones_db"]
+            Prometheus["prometheus"]
+            subgraph Grafana["grafana"]
+                RED["Dashboard RED"]
+                Alertas["Grafana Alerting"]
+                Politica["Notification Policy"]
+            end
+        end
+    end
+
+    Cliente -->|"POST /auth/login"| Identidad
+    Identidad -->|"JWT firmado con HS256"| Cliente
+    Cliente -->|"Authorization: Bearer"| API
+    Identidad -->|"identidad_db"| DB
+    API -->|"transacciones_db"| DB
+    Prometheus -->|"GET /metrics"| Identidad
+    Prometheus -->|"GET /metrics"| API
+    RED -->|"PromQL"| Prometheus
+    Alertas -->|"Evaluación PromQL"| Prometheus
+    Alertas --> Politica
+    Politica -->|"FIRING y RESOLVED"| Telegram
+    Admin -->|"SSH"| SG
+    SG --> SSH
+    SSH -->|"127.0.0.1:3000"| RED
+    SSH -->|"127.0.0.1:9090"| Prometheus
+```
+
+| Servicio | Puerto interno | Puerto publicado en el host |
 | --- | --- | --- |
-| `identidad_db.usuarios` | `id INTEGER` identity y clave primaria; `username VARCHAR(100)` único; `password_hash TEXT`; `role VARCHAR(20)` limitado a `admin` o `cliente`. | `identidad_app`: `SELECT`, `INSERT`. |
-| `transacciones_db.transacciones` | `id UUID` y clave primaria; `usuario VARCHAR(100)`; `monto NUMERIC(12,2)` positivo; `moneda VARCHAR(3)` limitada a `USD`; `fecha TIMESTAMPTZ`. | `transacciones_app`: `INSERT`. |
+| `postgres` | `5432` | Sin publicar |
+| `servicio-identidad` | `5000` | `127.0.0.1:5000` |
+| `api-transacciones` | `5001` | `127.0.0.1:5001` |
+| `prometheus` | `9090` | `127.0.0.1:9090` |
+| `grafana` | `3000` | `127.0.0.1:3000` |
 
-Las columnas son obligatorias. Cada rol de aplicación solo puede conectarse a su propia base y carece de privilegios para crear roles o bases. `postgres` administra ambas bases. No hay claves foráneas entre ellas.
+## 4. Tecnologías utilizadas
 
-## Estructura del repositorio
+| Componente | Versión o imagen |
+| --- | --- |
+| Python | 3.11 (`python:3.11-slim`); simulador con la biblioteca estándar |
+| Flask, Gunicorn y Werkzeug | `3.1.3`, `27.0.1` y `3.1.9`, respectivamente |
+| PyJWT | `2.15.1`, con firma HS256 |
+| Psycopg | `psycopg[binary]==3.3.10` |
+| PostgreSQL | 16 (`postgres:16`) |
+| Cliente de métricas | `prometheus-client==0.26.0` |
+| Prometheus | `prom/prometheus:v3.17.0` |
+| Grafana OSS | `grafana/grafana:13.4.0` |
+| Orquestación y despliegue | Docker Engine y Docker Compose en Amazon EC2 con Ubuntu Server |
+
+Los dos microservicios ejecutan Gunicorn con un worker y un usuario sin privilegios de root. Las notificaciones se envían mediante la integración de Telegram de Grafana.
+
+## 5. Estructura del repositorio
 
 ```text
 .
-├── .env.example           # Variables de entorno con valores ficticios
-├── .gitignore             # Exclusiones de Git para secretos y archivos locales
-├── docker-compose.yml     # PostgreSQL, los microservicios, Prometheus y Grafana
+├── .env.example
+├── .gitattributes
+├── .gitignore
+├── docker-compose.yml
 ├── README.md
-├── postgres/init.sql      # Roles, bases, tablas y permisos
-├── servicio-identidad/    # Servicio de autenticación y JWT implementado
-├── api-transacciones/     # API protegida de transacciones simuladas
-├── prometheus/
-│   └── prometheus.yml     # Trabajos de recolección y retención de métricas
+├── servicio-identidad/    # Flask, JWT, PostgreSQL, métricas y pruebas
+├── api-transacciones/     # API de pagos simulados y pruebas
+├── postgres/init.sql
+├── prometheus/prometheus.yml
 ├── grafana/
-│   ├── provisioning/datasources/prometheus.yml
-│   ├── provisioning/dashboards/dashboards.yml
-│   ├── provisioning/alerting/rules.yml
-│   └── dashboards/fintech-red.json
+│   ├── dashboards/fintech-red.json
+│   └── provisioning/
+│       ├── alerting/rules.yml
+│       ├── dashboards/dashboards.yml
+│       └── datasources/prometheus.yml
 └── scripts/
     ├── simular_incidentes.py
     └── test_simulador.py
 ```
 
-Los directorios reservados contienen un `.gitkeep` para que Git pueda conservarlos mientras estén vacíos.
-
-## Servicio de Identidad
-
-Al arrancar, Identidad inserta las cuentas de prueba que falten con su rol y un hash de la contraseña. Reiniciar no duplica usuarios ni cambia sus contraseñas o roles. Si una cuenta existente tiene un rol distinto del configurado, el servicio interrumpe el arranque. Cambiar la contraseña de prueba en `.env` no cambia la contraseña de una cuenta ya creada.
-
-### Endpoints
+## 6. Servicio de identidad y autenticación JWT
 
 | Método y ruta | Entrada | Respuesta |
 | --- | --- | --- |
-| `POST /auth/login` | JSON con `username` y `password` | `200` con `access_token`, `token_type` (`Bearer`) y `expires_in` en segundos; `400` ante datos inválidos, `401` ante credenciales incorrectas o `500` si falla la consulta a PostgreSQL. |
-| `GET /auth/verify` | `Authorization: Bearer <token>` | `200` con `valid`, `username`, `role` y `exp` (segundos Unix en UTC); `401` con `WWW-Authenticate: Bearer` si el token falta o es inválido, o `500` si falla la consulta a PostgreSQL. |
-| `GET /health` | Sin autenticación | `200` con `{"status":"UP","service":"servicio-identidad"}` o `503` con `status: DOWN` si la base no responde. |
+| `POST /auth/login` | JSON con `username` y `password` | `200` con `access_token`, `token_type` (`Bearer`) y `expires_in` en segundos; `400` si el cuerpo o los campos son inválidos, `401` si las credenciales son incorrectas o `500` si falla PostgreSQL. |
+| `GET /auth/verify` | `Authorization: Bearer <token>` | `200` con `valid`, `username`, `role` y `exp`; `401` si falta el JWT o no es válido, o `500` si falla PostgreSQL. |
+| `GET /health` | Sin autenticación | `200` con `status: UP` o `503` con `status: DOWN` si no responde la base de datos. Incluye `service`. |
+| `GET /metrics` | Sin autenticación | `200` con las métricas en formato Prometheus. |
 
-Los JWT conservan los claims `sub`, `role`, `iss`, `aud`, `iat` y `exp`, con `iss=servicio-identidad` y `aud=api-transacciones`.
+Identidad firma los JWT con **HS256**. Los claims son `sub` (usuario), `role`, `iss` (`servicio-identidad`), `aud` (`api-transacciones`), `iat` y `exp` (tiempos Unix). La vigencia se configura con `JWT_EXPIRATION_MINUTES`; la plantilla propone **15 minutos**. Identidad verifica la firma, el vencimiento, el emisor, la audiencia y que la cuenta y su rol coincidan con `identidad_db`. Un `401` por JWT inválido o ausente incluye `WWW-Authenticate: Bearer`.
 
-## API de Transacciones
+## 7. API de transacciones y autorización por roles
 
-La API no recibe las contraseñas de las cuentas de prueba ni accede a Identidad o a su base de datos. Guarda únicamente pagos simulados aceptados. Las peticiones rechazadas y las simulaciones de fallo o latencia no insertan registros.
+Los endpoints protegidos requieren `Authorization: Bearer <token>`. La API verifica el JWT localmente con la clave compartida y comprueba la correspondencia entre el usuario del token y las cuentas y roles configurados. No accede a Identidad ni a su base de datos.
 
-### Endpoints y permisos
-
-| Método y ruta | Sin JWT válido | `cliente` | `admin` | Comportamiento |
-| --- | --- | --- | --- | --- |
-| `POST /api/pagos` | `401` | `200`, `400` o `500` | `200`, `400` o `500` | Recibe `{"monto":50.00,"moneda":"USD"}`. Tras confirmar la inserción devuelve `mensaje`, `id_transaccion` (UUID), `monto` numérico, `moneda`, `usuario` del JWT y `fecha` en UTC. Si falla la escritura o el commit, devuelve `500`. |
-| `GET /api/error` | `401` | `403` | `500` | Simula un fallo de conexión con la pasarela de pagos sin detener el servicio. |
-| `GET /api/lento` | `401` | `200` | `200` | Simula una respuesta lenta con un retraso de 3 segundos. Durante la espera, el único worker no atiende otras peticiones. |
-| `GET /health` | `200` o `503` | `200` o `503` | `200` o `503` | Devuelve `{"status":"UP","service":"api-transacciones"}` o `503` con `status: DOWN` si la base no responde. |
-
-Los endpoints protegidos usan `Authorization: Bearer <token>`. Las respuestas `401` incluyen `WWW-Authenticate: Bearer`; `403` indica que el JWT es válido pero el rol no tiene permiso. Para pagos se admite un objeto JSON con moneda `USD` y un monto numérico finito entre `0.01` y `9999999999.99`, con hasta dos decimales significativos. Por ejemplo, `1.230` se admite y `1.234` se rechaza con `400`.
-
-## Métricas HTTP (RED)
-
-El modelo **RED** observa la **tasa de peticiones** (Rate), los **errores** (Errors) y su **duración** (Duration).
-
-| Métrica | Tipo | Uso |
+| Método y ruta | Rol | Respuesta |
 | --- | --- | --- |
-| `http_requests_total` | Counter | Cuenta cada petición instrumentada una vez. Permite calcular la tasa y filtrar errores por código HTTP. |
-| `http_request_duration_seconds` | Histogram | Mide la latencia en segundos. El dashboard usa sus buckets para estimar el percentil 95 con `histogram_quantile()`. |
+| `POST /api/pagos` | `admin`, `cliente` | `200` tras confirmar el pago simulado; `400` si los datos no son válidos o `500` si falla la persistencia. |
+| `GET /api/error` | Solo `admin` | `500` simulado; `403` para un `cliente` autenticado. No detiene el servicio. |
+| `GET /api/lento` | `admin`, `cliente` | `200` tras una espera de tres segundos. |
+| `GET /health` | Sin autenticación | `200` con `status: UP` o `503` con `status: DOWN` si no responde la base de datos. Incluye `service`. |
+| `GET /metrics` | Sin autenticación | `200` con las métricas en formato Prometheus. |
 
-Ambas métricas usan `service` (`servicio-identidad` o `api-transacciones`), `method`, `endpoint` (ruta normalizada de Flask) y `status` (código HTTP como texto). Las muestras `_bucket` incluyen además `le`, el límite superior acumulado del bucket.
+Los endpoints protegidos devuelven `401` con `WWW-Authenticate: Bearer` si falta el JWT o no es válido. `403` indica que el JWT es válido pero el rol no tiene permiso. Un pago acepta, por ejemplo, `{"monto":50.00,"moneda":"USD"}`. El monto debe ser finito, entre `0.01` y `9999999999.99` y con hasta dos cifras decimales significativas. La respuesta incluye `mensaje`, `id_transaccion` (UUID), `monto`, `moneda`, `usuario` y `fecha` en UTC. Los rechazos y las simulaciones de error o latencia no registran pagos.
 
-`before_request` guarda el inicio en `flask.g` con `time.perf_counter()`. `after_request` usa el código de la respuesta final y registra la duración sin cambiar el cuerpo ni los encabezados. La medición incluye autenticación, autorización, lógica de negocio y PostgreSQL cuando corresponde. Los fallos de consulta, inserción o commit quedan como `500`, igual que el error simulado y los errores inesperados que Flask convierte en respuestas `500`.
+## 8. PostgreSQL y persistencia
 
-Solo se instrumentan `POST /auth/login`, `GET /auth/verify`, `POST /api/pagos`, `GET /api/error` y `GET /api/lento`. `/metrics` y `/health` quedan fuera, incluso cuando el healthcheck devuelve `503`. El endpoint `GET /metrics` no requiere JWT ni consulta PostgreSQL. La exposición no incluye datos de usuarios o pagos, parámetros de consulta, IP ni secretos.
+Un solo servidor PostgreSQL mantiene dos bases independientes:
 
-Cada instancia de Flask tiene su propio registro. Las series esperadas del contador se publican en cero desde el arranque para que Prometheus pueda calcular posteriormente incrementos con `increase()`. El histograma empieza a publicar muestras después de la primera observación de cada combinación de etiquetas. Las métricas viven en el proceso de Gunicorn (un worker) y se reinician con él; los usuarios y pagos permanecen en el volumen `postgres_data`.
+| Base y tabla | Datos | Permisos del rol de aplicación |
+| --- | --- | --- |
+| `identidad_db.usuarios` | ID entero, nombre único, hash de contraseña y rol `admin` o `cliente`. | `identidad_app`: `SELECT`, `INSERT`. |
+| `transacciones_db.transacciones` | UUID, usuario, `monto NUMERIC(12,2)`, moneda USD y `fecha TIMESTAMPTZ`. | `transacciones_app`: `INSERT`. |
 
-```powershell
-curl.exe http://127.0.0.1:5000/metrics
-curl.exe http://127.0.0.1:5001/metrics
-```
+Cada rol de aplicación solo puede conectarse a su base y no puede crear roles ni bases. Los microservicios usan consultas parametrizadas con Psycopg. Identidad almacena hashes de Werkzeug; Transacciones valida los montos con `Decimal` y confirma la inserción antes de devolver `200`.
 
-Ejemplo de exposición:
+`postgres/init.sql` crea las bases, roles y tablas **solo al inicializar un volumen vacío**. Al arrancar, Identidad inserta las cuentas de prueba que falten sin duplicar usuarios ni sobrescribir sus contraseñas o roles. Si un rol existente no coincide con el configurado, el servicio no arranca. Editar las contraseñas en `.env` no modifica las cuentas ni las credenciales de una base ya inicializada.
 
-```text
-http_requests_total{endpoint="/api/error",method="GET",service="api-transacciones",status="500"} 0.0
-http_request_duration_seconds_bucket{endpoint="/api/lento",le="4.0",method="GET",service="api-transacciones",status="200"} 1.0
-```
-
-## Prometheus y Grafana
-
-Compose fija las imágenes oficiales `prom/prometheus:v3.17.0` y `grafana/grafana:13.4.0`, ambas disponibles para `linux/amd64`.
-
-Prometheus lee `prometheus/prometheus.yml` en modo de solo lectura. Recolecta métricas de estos dos trabajos estáticos cada **5 segundos**, con un tiempo máximo de **4,5 segundos** por recolección (`4500ms`) y un intervalo de evaluación de **10 segundos**:
-
-| Trabajo | URL interna |
+| Volumen | Datos persistentes |
 | --- | --- |
-| `servicio-identidad` | `http://servicio-identidad:5000/metrics` |
-| `api-transacciones` | `http://api-transacciones:5001/metrics` |
+| `postgres_data` | Bases, roles, usuarios y pagos. |
+| `prometheus_data` | Series temporales, con una retención de 7 días. |
+| `grafana_data` | Usuarios, dashboard, reglas y configuración manual de notificaciones. |
 
-Las métricas conservan las etiquetas emitidas por los microservicios. Prometheus añade `job` para identificar el trabajo de recolección. Las reglas de alerta se evalúan en Grafana.
+Las [pruebas de integración](#15-pruebas-unitarias-y-de-integración) incluyen consultas de solo lectura para comprobar usuarios, permisos y pagos sin mostrar hashes.
 
-Al arrancar, Grafana lee `grafana/provisioning/datasources/prometheus.yml` y registra **Prometheus** como fuente predeterminada, con UID `prometheus` y edición deshabilitada. Las consultas se envían desde Grafana a `http://prometheus:9090` mediante su proxy, usando `POST` y un intervalo mínimo de `5s`. El acceso anónimo y el registro público de usuarios están deshabilitados.
+## 9. Configuración del entorno
 
-### Validar y arrancar solo la observabilidad
+En una instalación nueva, usa `.env.example` como base para el archivo `.env` de la raíz y reemplaza los valores ficticios por secretos independientes. Si ya existe un `.env`, consérvalo.
 
-Desde la raíz del repositorio, configura `GF_SECURITY_ADMIN_USER` y `GF_SECURITY_ADMIN_PASSWORD` en tu `.env` local. Usa una contraseña propia; estas variables crean la cuenta administrativa inicial de Grafana cuando su volumen está vacío.
+| Variables | Uso |
+| --- | --- |
+| `POSTGRES_PASSWORD`, `IDENTIDAD_DB_PASSWORD`, `TRANSACCIONES_DB_PASSWORD` | Tres contraseñas distintas para `postgres`, `identidad_app` y `transacciones_app`. |
+| `JWT_SECRET`, `JWT_ALGORITHM` | Clave aleatoria de al menos 32 bytes en UTF-8, compartida entre los microservicios; algoritmo `HS256`. |
+| `JWT_EXPIRATION_MINUTES` | Vigencia del JWT en minutos; entero positivo. |
+| `TEST_ADMIN_USERNAME`, `TEST_CLIENTE_USERNAME` | Nombres distintos de hasta 100 caracteres. |
+| `TEST_ADMIN_PASSWORD`, `TEST_CLIENTE_PASSWORD` | Contraseñas de las cuentas iniciales; solo se pasan a Identidad. |
+| `GF_SECURITY_ADMIN_USER`, `GF_SECURITY_ADMIN_PASSWORD` | Credenciales del administrador inicial de Grafana; se usan al inicializar su volumen por primera vez. |
 
-```powershell
+Compose suministra `DB_HOST=postgres`, `DB_PORT=5432`, el nombre de la base, el rol y la contraseña adecuados para cada microservicio. El token y el Chat ID de Telegram se configuran únicamente en Grafana.
+
+En Windows, para crear la copia inicial, ejecuta `if (-not (Test-Path .env)) { Copy-Item .env.example .env }` en PowerShell y edita el archivo localmente. En Ubuntu puedes usar el generador de la [sección de EC2](#14-despliegue-en-aws-ec2), que asigna permisos `600` sin imprimir los valores.
+
+## 10. Ejecución local con Docker Compose
+
+Desde la raíz, con Docker Compose disponible y el `.env` preparado:
+
+```console
 docker compose config --quiet
-$promConfig = (Resolve-Path ./prometheus/prometheus.yml).Path
-docker run --rm --network none --tmpfs /prometheus --entrypoint /bin/promtool `
-    --mount "type=bind,source=$promConfig,target=/etc/prometheus/prometheus.yml,readonly" `
-    prom/prometheus:v3.17.0 check config /etc/prometheus/prometheus.yml
-```
-
-Con los tres servicios anteriores ya en marcha, este comando inicia únicamente Prometheus y Grafana:
-
-```powershell
-docker compose up -d --no-deps prometheus grafana
+docker compose up -d --build --wait --wait-timeout 180
 docker compose ps
 ```
 
-1. Abre [Prometheus](http://127.0.0.1:9090) y entra a [Targets](http://127.0.0.1:9090/targets). Tras las primeras recolecciones, los trabajos `servicio-identidad` y `api-transacciones` deben aparecer como `UP`.
-2. Abre [Grafana](http://127.0.0.1:3000), inicia sesión con el usuario administrativo y abre **Explore**. Selecciona la fuente **Prometheus**, ejecuta la consulta `up` de abajo y comprueba que devuelve dos series con valor `1`.
+Compose espera el healthcheck de PostgreSQL antes de iniciar los microservicios. Comprueba `http://127.0.0.1:5000/health` y `http://127.0.0.1:5001/health`: ambos deben devolver `200` y `status: UP`. Grafana está en [localhost:3000](http://127.0.0.1:3000) y Prometheus en [localhost:9090](http://127.0.0.1:9090). Si algún puerto está ocupado, identifica el proceso que lo usa antes de arrancar.
 
-### Consultas PromQL
+## 11. Prometheus y dashboard RED
 
-```promql
-up{job=~"servicio-identidad|api-transacciones"}
-sum by (service) (http_requests_total)
-sum by (service, status) (http_requests_total)
-sum by (service) (increase(http_requests_total{status=~"401|403"}[1m]))
-sum by (service) (increase(http_requests_total{status="500"}[1m]))
-histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket[5m])))
-```
+Prometheus consulta `/metrics` de ambos microservicios cada **5 s** con un timeout de **4.5 s**. Comprueba que los targets `servicio-identidad` y `api-transacciones` estén `UP` en [Status → Targets](http://127.0.0.1:9090/targets). Los servicios publican `http_requests_total` y `http_request_duration_seconds` con las etiquetas `service`, `method`, `endpoint` y `status`. `/health` y `/metrics` no se incluyen en el recuento.
 
-Las dos consultas sobre `http_requests_total` sin `increase()` muestran contadores acumulados. `increase()` estima el incremento dentro de la ventana temporal y puede devolver valores decimales. El p95 necesita peticiones que generen observaciones del histograma y suficientes muestras recolectadas en la ventana de cinco minutos; al inicio puede no haber un resultado útil.
+En Grafana, abre **Dashboards → Fintech → Fintech - Observabilidad RED** (`fintech-red`). El aprovisionamiento configura la fuente `prometheus`, con destino interno `http://prometheus:9090`. El dashboard muestra los últimos 15 minutos y se actualiza cada 10 segundos. RED reúne **tasa de peticiones, errores y duración**:
 
-## Dashboard Fintech - Observabilidad RED
-
-El dashboard usa el UID `fintech-red` y la fuente `prometheus`. Abre por defecto los últimos **15 minutos**, se actualiza cada **10 segundos** y usa la zona horaria del navegador. Las gráficas distinguen los servicios tanto por su nombre en la leyenda como por el trazo: continuo para Identidad y discontinuo para Transacciones.
-
-| Panel | Qué muestra |
+| Panel | Interpretación |
 | --- | --- |
-| Disponibilidad de Identidad y de Transacciones | Dos indicadores instantáneos: `UP` si Prometheus pudo recolectar `/metrics`, `DOWN` si el último intento falló y `SIN DATOS` si falta la serie. `UP` no confirma la disponibilidad de PostgreSQL. |
-| Peticiones por minuto | Tasa estimada de peticiones HTTP de cada servicio. |
-| Errores de seguridad (401/403) | Incremento estimado durante el último minuto. La referencia visual está en **10**; la regla de seguridad evalúa ese umbral por servicio. |
-| Errores operativos (HTTP 500) | Incremento estimado durante el último minuto, incluidos los fallos simulados, inesperados y de PostgreSQL. La referencia visual está en **5**; la regla operativa evalúa ese umbral solo para Transacciones. |
-| Latencia p95 | Estimación del percentil 95 de la duración en los últimos cinco minutos, expresada en segundos. La referencia visual está en **2 s**. |
+| Disponibilidad de Identidad y de Transacciones | Dos indicadores instantáneos: `UP`, `DOWN` o `SIN DATOS`. `up` mide la recolección de Prometheus, no el estado de PostgreSQL. |
+| Peticiones por minuto | Tasa estimada por servicio. |
+| Errores de seguridad (401/403) | Incremento estimado en el último minuto; referencia visual de 10. |
+| Errores operativos (HTTP 500) | Incremento estimado por servicio en el último minuto; referencia visual de 5. |
+| Latencia p95 | Percentil 95 estimado en los últimos 5 minutos, en segundos; referencia visual de 2 s. No tiene regla de alerta. |
 
-Las líneas de referencia son guías del dashboard. Las dos reglas se administran por separado en Grafana Alerting.
-
-### Consultas del dashboard
+Consultas del dashboard, en el mismo orden:
 
 ```promql
 up{job="servicio-identidad"}
@@ -189,64 +202,34 @@ sum by (service) (increase(http_requests_total{status="500"}[1m]))
 histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket[5m])))
 ```
 
-`rate()` estima el crecimiento del contador por segundo; multiplicar por 60 lo expresa en peticiones por minuto. `increase()` estima cuántas respuestas se sumaron en la ventana y puede devolver decimales. `histogram_quantile()` estima el punto por debajo del cual se encuentra aproximadamente el 95 % de las duraciones observadas a partir de los buckets acumulados; no es un promedio ni un máximo.
+`rate()` estima el cambio por segundo; `increase()` estima el cambio acumulado en la ventana y puede devolver decimales. El p95 se calcula a partir de buckets y requiere tráfico y muestras suficientes. Los valores ausentes se muestran como huecos. Para consultar ambas recolecciones en **Grafana → Explore → Prometheus**, ejecuta `up{job=~"servicio-identidad|api-transacciones"}` y comprueba que las dos series valgan `1`.
 
-Si no hay tráfico en las rutas instrumentadas o faltan muestras del histograma, el p95 se queda sin dato. Las gráficas dejan esos huecos visibles en lugar de rellenarlos con cero.
+El JSON versionado es la fuente de configuración del dashboard: Grafana carga el archivo en modo de solo lectura y comprueba cambios cada 30 segundos.
 
-### Validar y cargar el dashboard
+## 12. Grafana Alerting y Telegram
 
-El proveedor `fintech-dashboards`, definido en `grafana/provisioning/dashboards/dashboards.yml`, carga `grafana/dashboards/fintech-red.json` automáticamente en la carpeta **Fintech**. Compose monta ambos directorios en modo de solo lectura. El proveedor vuelve a revisar el directorio cada 30 segundos. Edita el JSON versionado para cambiar el dashboard; no se requiere importarlo ni editarlo desde la interfaz.
+Grafana aprovisiona la fuente de datos, el dashboard y las dos reglas del grupo `fintech-incidentes`. El grupo se evalúa cada **10 s**, con **Pending period: 0 s** y **Keep firing for: 0 s**.
 
-Desde la raíz, valida la configuración y recrea solo Grafana para aplicar los montajes:
-
-```powershell
-docker compose config --quiet
-Get-Content ./grafana/dashboards/fintech-red.json -Raw -Encoding UTF8 | ConvertFrom-Json | Out-Null
-docker compose up -d --no-deps --force-recreate grafana
-```
-
-El comando conserva `grafana_data` y deja en ejecución los demás servicios. Inicia sesión en [Grafana](http://127.0.0.1:3000) y abre **Dashboards → Fintech → Fintech - Observabilidad RED**.
-
-## Alertas automáticas de incidentes
-
-Los microservicios exponen `/metrics`, Prometheus recolecta cada **5 s** y Grafana evalúa el grupo `fintech-incidentes` cada **10 s**. Grafana Alerting pasa las instancias a la **Notification Policy**, que puede dirigirlas al Contact Point **Telegram - Fintech** configurado desde la interfaz.
-
-| Regla | Alcance | Condición estricta |
+| Regla | Umbral estricto durante el último minuto | Alcance |
 | --- | --- | --- |
-| `fintech-operativo` — Incidente Operativo - HTTP 500 | Solo `api-transacciones` | **Más de 5** respuestas `500` en 1 minuto. |
-| `fintech-seguridad` — Incidente de Seguridad - HTTP 401/403 | Una instancia independiente por servicio | **Más de 10** respuestas `401` o `403` en 1 minuto. |
-
-Consultas instantáneas (operativa y de seguridad, respectivamente):
+| `fintech-seguridad` | Más de 10 respuestas HTTP `401` o `403` | Una instancia por microservicio. |
+| `fintech-operativo` | Más de 5 respuestas HTTP `500` | Exclusivamente `api-transacciones`. |
 
 ```promql
-sum by (service) (increase(http_requests_total{service="api-transacciones",status="500"}[1m]))
 sum by (service) (increase(http_requests_total{status=~"401|403"}[1m]))
+sum by (service) (increase(http_requests_total{service="api-transacciones",status="500"}[1m]))
 ```
 
-La consulta **A** devuelve el incremento estimado de la última ventana de un minuto. La expresión **B** (*Threshold*, `IS ABOVE`) aplica el umbral al valor sin redondear y conserva `service`. Ambas reglas tienen *Pending period* y *Keep firing for* en **0 s**. **FIRING** indica que se superó el umbral; **RESOLVED** indica el cierre de una instancia previamente activa. En una recuperación normal, el valor vuelve a ser menor o igual al umbral. Los contadores acumulados **no se reinician**: a medida que las respuestas salen de la ventana móvil, `increase()` disminuye y puede devolver decimales.
+La condición Threshold aplica `IS ABOVE` al valor sin redondear. Conserva `service` y las etiquetas de enrutamiento `severity=critical` y `project=fintech`, además de `incident_type`. El valor se redondea a dos decimales únicamente en la anotación `valor`. Las alertas enlazan a `fintech-red`, panel 4 para seguridad y panel 5 para operativos.
 
-Las etiquetas `severity=critical`, `project=fintech` e `incident_type` (`operativo` o `seguridad`) permiten enrutar y clasificar incidentes; Grafana aporta `alertname` y Prometheus aporta `service`. Las anotaciones `summary`, `description`, `valor` (consulta A con dos decimales) y `umbral` dan contexto sin cambiar la identidad de la alerta. Las reglas enlazan al dashboard `fintech-red`, panel **5** para Operaciones y panel **4** para Seguridad.
+**FIRING** indica que se superó el umbral. **RESOLVED** identifica el cierre de una instancia activa: con recolección normal, el valor vuelve al umbral o por debajo cuando los errores salen de la ventana, sin reiniciar los contadores. Los estados `NoData` y `Error` se distinguen de los incidentes HTTP. Si desaparece una serie, un cierre por `MissingSeries` no demuestra una recuperación real.
 
-`NoData` (sin resultados) y `Error` (fallo de evaluación) son estados distintos de los incidentes HTTP; Grafana puede generar `DatasourceNoData` o `DatasourceError` con sus propias etiquetas. Las reglas no rellenan con cero. Si desaparece solo una serie mientras las demás siguen presentes, Grafana puede cerrar esa instancia con motivo `MissingSeries`; ese cierre no confirma una caída real del valor.
+### Configuración manual por instalación
 
-### Aplicar el provisioning y comprobar las reglas
-
-El archivo `grafana/provisioning/alerting/rules.yml` versionado en GitHub es la fuente de las dos reglas. Grafana lo carga al iniciar desde un montaje de solo lectura. Desde la raíz del repositorio:
-
-```powershell
-docker compose config --quiet
-docker compose up -d --no-deps --force-recreate grafana
-```
-
-El comando conserva `grafana_data` y no recrea los demás contenedores. En [Grafana](http://127.0.0.1:3000), abre **Alerting → Alert rules → Fintech → fintech-incidentes** y comprueba que haya dos reglas sin pausar, con evaluaciones correctas. Para comprobar la conexión con la fuente de datos, ejecuta las consultas en **Explore → Prometheus** y verifica las etiquetas `service` devueltas.
-
-### Configurar Telegram manualmente
-
-1. En Telegram, abre el contacto oficial **@BotFather**, ejecuta `/newbot` y elige un nombre y un usuario terminado en `bot`. Guarda el token de forma privada.
-2. Crea o abre un **grupo privado** de pruebas y añade el bot con permiso para enviar mensajes. Abre el grupo en [Telegram Web A](https://web.telegram.org/a/) y copia el identificador numérico que aparece después de `#` en la URL, incluido su signo negativo y todo el prefijo si empieza con `-100`. Ese es el **Chat ID** del grupo.
-3. En Grafana, abre **Alerting → Notification configuration → Contact points** y crea **Telegram - Fintech** con la integración **Telegram**. Introduce el **Bot API Token** y el **Chat ID** solo en el formulario. Deja desactivada la opción **Disable resolved message** para permitir recuperaciones. Usa **Test** para verificar que el grupo recibe una notificación de prueba y guarda el contacto.
-
-Para personalizar el mensaje, abre **Notification templates**, crea un grupo de plantillas y pega este contenido:
+1. Abre el contacto oficial **@BotFather**, ejecuta `/newbot` y elige un usuario terminado en `bot`. Guarda el token de forma privada.
+2. Añade el bot a un **grupo privado** con permiso para enviar mensajes. Abre el grupo en [Telegram Web A](https://web.telegram.org/a/) y copia el identificador numérico tras `#` en la URL, con su signo y prefijo completos. Ese es el **Chat ID**.
+3. En **Alerting → Notification configuration → Contact points**, crea **Telegram - Fintech** con la integración **Telegram**. Introduce el token y el Chat ID solo en ese formulario. Deja desactivada la opción **Disable resolved message**, usa **Test** y guarda el contacto.
+4. En **Notification templates**, crea un grupo y pega esta plantilla:
 
 ```gotemplate
 {{ define "fintech.telegram.message" -}}
@@ -262,155 +245,163 @@ Umbral: {{ or (index .Annotations "umbral") "N/D" }}
 {{ end }}
 ```
 
-Guarda el grupo. En el contacto **Telegram - Fintech**, abre **Optional settings**, selecciona **Parse Mode: None** y escribe `{{ template "fintech.telegram.message" . }}` en **Message**. Guarda y vuelve a probar; la notificación de prueba puede mostrar `N/D` en campos que solo existen para las alertas del proyecto.
+En **Optional settings** del contacto, elige **Parse Mode: None** y escribe `{{ template "fintech.telegram.message" . }}` en **Message**. Guarda y verifica el contacto con **Test**; la alerta de prueba puede mostrar `N/D`.
 
-En **Notification policies**, añade una política hija de la raíz con los dos matchers `severity = critical` y `project = fintech`, y selecciona **Telegram - Fintech** como Contact Point. Activa **Override grouping** y **Override general timings**:
+En **Notification policies**, crea una política hija con los matchers `severity = critical` y `project = fintech`, y selecciona **Telegram - Fintech**. Activa **Override grouping** y **Override general timings**:
 
-| Campo | Valor |
+| Opción | Valor |
 | --- | --- |
 | Group by | `alertname`, `service` |
 | Group wait | `5s` |
 | Group interval | `30s` |
 | Repeat interval | `5m` |
 
-Guarda la política y confirma que una política hermana anterior no capture los incidentes antes de llegar a ella. El grupo de reglas usa esta política; no se asigna un contacto directamente a ninguna regla.
+Comprueba que ninguna política hermana anterior capture los incidentes y que las reglas se evalúen en **Alerting → Alert rules → Fintech → fintech-incidentes**. **Test** verifica el destino; la demostración verifica el flujo completo. En cada instalación, local o en EC2, el contacto, la plantilla y la política se configuran manualmente en Grafana.
 
-**Credenciales:** no pongas el token, el Chat ID, contraseñas ni JWT en Git, capturas, comandos compartidos o exportaciones. En una nueva instancia de Grafana en AWS, las reglas se cargarán desde los archivos de GitHub; configura allí manualmente el Contact Point, la plantilla y la Notification Policy.
+## 13. Simulador automatizado
 
-### Pruebas manuales controladas en localhost
-
-Con las reglas evaluándose y Prometheus recolectando normalmente, ejecuta las pruebas por separado. Primero, genera **15 respuestas `401`** del Servicio de Identidad por falta de JWT:
-
-```powershell
-1..15 | ForEach-Object {
-    curl.exe -sS -o NUL -w "%{http_code}\n" http://127.0.0.1:5000/auth/verify
-}
-```
-
-Después de observar la recuperación, autentícate con una cuenta de prueba con rol **admin** y genera **8 respuestas `500`** en el endpoint de simulación. El JWT queda en memoria de PowerShell:
-
-```powershell
-$cuentaAdmin = Get-Credential -Message 'Ingresa la cuenta admin de prueba'
-$sesionAdmin = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:5000/auth/login' `
-    -ContentType 'application/json' -Body (@{
-        username = $cuentaAdmin.UserName
-        password = $cuentaAdmin.GetNetworkCredential().Password
-    } | ConvertTo-Json)
-$cabecerasAdmin = @{ Authorization = "Bearer $($sesionAdmin.access_token)" }
-
-try {
-    1..8 | ForEach-Object {
-        try {
-            $respuesta = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5001/api/error' `
-                -Headers $cabecerasAdmin -ErrorAction Stop
-            $codigo = [int]$respuesta.StatusCode
-        } catch {
-            if ($null -eq $_.Exception.Response) { throw 'No se recibió una respuesta HTTP.' }
-            $codigo = [int]$_.Exception.Response.StatusCode
-        }
-        if ($codigo -ne 500) { throw "Se esperaba HTTP 500; se recibió $codigo." }
-        $codigo
-    }
-} finally {
-    Remove-Variable cuentaAdmin, sesionAdmin, cabecerasAdmin
-}
-```
-
-Tras cada ráfaga, comprueba **Firing** en Grafana después de la siguiente recolección y evaluación. Deja de enviar peticiones y espera a que los errores salgan de la ventana de un minuto. La instancia debe volver a **Normal**; si Telegram está configurado, verifica **FIRING** y después **RESOLVED**, teniendo en cuenta los tiempos de agrupación. La prueba de un Contact Point por sí sola no comprueba el enrutamiento de una alerta real.
-
-## Simulador interactivo de incidentes
-
-El simulador de la etapa 8 reproduce la demostración del laboratorio y comprueba los umbrales y la recuperación mediante Prometheus. Requiere **Python 3.11**, una terminal interactiva y el sistema Compose activo. Usa solo la biblioteca estándar y las URLs locales de Identidad (`127.0.0.1:5000`), Transacciones (`127.0.0.1:5001`) y Prometheus (`127.0.0.1:9090`). En el futuro, se ejecutará desde la sesión SSH de la instancia EC2 con esas mismas URLs locales.
-
-Desde la raíz del repositorio en Windows:
+Desde la raíz en Windows, con Python 3.11 y Docker Compose en marcha:
 
 ```powershell
 py -3.11 scripts/simular_incidentes.py
-py -3.11 -m unittest discover -s scripts -p test_simulador.py -v
 ```
 
-En Ubuntu, con Python 3.11 disponible:
+En Ubuntu con Python 3.11 instalado puedes usar `python3.11 scripts/simular_incidentes.py`. En EC2, desde la sesión SSH y la raíz del repositorio, reutiliza la imagen de Identidad:
 
 ```bash
-python3.11 scripts/simular_incidentes.py
-python3.11 -m unittest discover -s scripts -p test_simulador.py -v
+sudo docker run --rm -it \
+  --network host \
+  --mount "type=bind,source=$PWD/scripts,target=/scripts,readonly" \
+  --entrypoint python \
+  fintech-identidad:db \
+  /scripts/simular_incidentes.py
 ```
 
-| Opción | Escenario | Resultado esperado |
-| --- | --- | --- |
-| `1` | Flujo normal: login y verificación del cliente, seguidos de un pago de USD 50.00. | HTTP `200` en los tres pasos; se muestra el UUID del pago. |
-| `2` | Seguridad: 15 pagos rechazados usando una copia del JWT con firma inválida, más una llamada independiente con un JWT válido de cliente a `/api/error`. | 15 respuestas `401` y una `403`; incremento **mayor que 10**, pago válido `200` y recuperación a cero. |
-| `3` | Operativo: ocho llamadas a `/api/error` con un JWT de administrador verificado. | Ocho respuestas `500` simuladas, incremento **mayor que 5**, pago válido `200` y recuperación a cero. |
-| `4` | Latencia: una petición a `/api/lento`, 10 s de espera y cinco peticiones adicionales secuenciales, separadas por 2 s. | Seis respuestas `200` y un promedio medido por el cliente. Este no es el p95 de Prometheus y no hay una regla de alerta por latencia. |
-| `5` | Demostración completa: ejecuta las opciones 1 a 4 en orden y presenta un resumen. | Se detiene con un resumen parcial si falla un escenario, incluida la recuperación de cualquiera de los incidentes. |
-| `0` | Salir. | Finaliza sin detener contenedores. |
+El comando usa la red de la instancia para acceder a sus puertos `127.0.0.1` y crea un contenedor temporal que existe solo mientras se ejecuta el simulador.
 
-Las cuentas de prueba proponen los nombres `cliente` y `admin`, que pueden cambiarse en el menú. Las contraseñas se introducen sin eco mediante `getpass`; el simulador no lee `.env` y conserva las credenciales y los JWT solo en memoria. Aborta con `Ctrl+C` si necesitas interrumpir la demostración. No compartas contraseñas ni JWT. **Cada pago válido queda registrado en PostgreSQL como dato de laboratorio**, incluidos los pagos de recuperación. Si se pierde la respuesta de un pago, el simulador no lo reintenta automáticamente.
-
-### Cómo se comprueban los incidentes
-
-Antes de cada escenario se verifica que ambos `/health` respondan `200 UP`. Antes de una ráfaga, también se comprueba que los dos targets estén `UP`, que la última recolección no tenga más de 15 s, que haya al menos 10 scrapes exitosos por target en el último minuto y que la métrica del incidente esté en cero. Si la métrica sigue por encima de cero por tráfico anterior, se espera hasta 120 s antes de cancelar el inicio.
-
-El script ejecuta estas consultas instantáneas en `/api/v1/query`:
-
-```promql
-up{job=~"servicio-identidad|api-transacciones"}
-time() - timestamp(up{job=~"servicio-identidad|api-transacciones"})
-sum_over_time(up{job=~"servicio-identidad|api-transacciones"}[1m])
-sum by (service) (increase(http_requests_total{status=~"401|403"}[1m]))
-sum by (service) (increase(http_requests_total{service="api-transacciones",status="500"}[1m]))
-```
-
-El simulador selecciona `service="api-transacciones"` en las consultas de incidentes. Cada ráfaga debe terminar en menos de 60 s. Después consulta cada 5 s: hasta **45 s** para observar que se superó el umbral y, tras el pago posterior, hasta **120 s** para observar un cero real. Una serie ausente, un `NaN` o un fallo de recolección no cuentan como recuperación. `increase()` estima los incrementos de la ventana móvil; no es necesario reiniciar los contadores. El resumen indica las respuestas observadas, los máximos durante la detección y recuperación, las comprobaciones pendientes y la duración total.
-
-Las pruebas unitarias usan mocks y no requieren Docker, credenciales ni conexión. Al ejecutar la demostración real, verifica **FIRING** y **RESOLVED** en el chat privado de Telegram y contrástalos con las horas mostradas en la terminal. El simulador comprueba métricas; no consulta el estado interno de Grafana ni confirma la entrega de mensajes.
-
-## Variables de entorno y Docker Compose
-
-Configura manualmente el `.env` local de la raíz con `.env.example` como referencia. Sustituye los secretos ficticios y usa tres contraseñas distintas para PostgreSQL. Compose pasa a cada contenedor únicamente las variables que necesita.
-
-| Variable | Valor esperado |
+| Opción | Escenario |
 | --- | --- |
-| `POSTGRES_PASSWORD` | Contraseña de administración de `postgres`. |
-| `IDENTIDAD_DB_PASSWORD`, `TRANSACCIONES_DB_PASSWORD` | Contraseñas independientes de `identidad_app` y `transacciones_app`. |
-| `JWT_SECRET`, `JWT_ALGORITHM` | Clave aleatoria de al menos 32 bytes en UTF-8 y algoritmo `HS256`. Se comparten entre los microservicios. |
-| `JWT_EXPIRATION_MINUTES` | Entero positivo para Identidad. La plantilla propone `15`. |
-| `TEST_ADMIN_USERNAME`, `TEST_CLIENTE_USERNAME` | Nombres distintos, con hasta 100 caracteres. Se comparten entre los microservicios. |
-| `TEST_ADMIN_PASSWORD`, `TEST_CLIENTE_PASSWORD` | Contraseñas iniciales de las cuentas de prueba. Solo se pasan a Identidad. |
-| `GF_SECURITY_ADMIN_USER`, `GF_SECURITY_ADMIN_PASSWORD` | Usuario y contraseña iniciales de administración. Solo se pasan a Grafana. |
+| `1` | Flujo normal: login, verificación y pago de USD 50.00 (`200`). |
+| `2` | Seguridad: 15 pagos rechazados (`401`) con un JWT de firma alterada y una comprobación adicional de permisos (`403`). |
+| `3` | Operativo: ocho respuestas `500` simuladas con una cuenta `admin` verificada. |
+| `4` | Latencia: una petición inicial, una espera de 10 s y cinco peticiones secuenciales separadas por 2 s. Muestra el promedio medido por el cliente, distinto del p95. |
+| `5` | Demostración completa en ese orden. Se detiene con un resumen parcial si falla un escenario obligatorio o su recuperación. |
+| `0` | Salir; `Ctrl+C` permite interrumpir la ejecución. |
 
-Compose proporciona `DB_HOST=postgres`, `DB_PORT=5432` y el `DB_NAME`, `DB_USER` y `DB_PASSWORD` propios de cada microservicio.
+Los nombres de cuenta propuestos son `cliente` y `admin`. Las contraseñas se piden sin eco y permanecen en memoria. **Cada pago válido, incluidos los pagos posteriores a los incidentes, queda registrado como dato de laboratorio.** El simulador no reintenta automáticamente un pago si se pierde su respuesta.
 
-Desde la raíz del repositorio:
+Antes de las ráfagas, el simulador comprueba los dos `/health`, que ambas series `up` sean `1`, que el scrape no tenga más de 15 s, que existan al menos 10 scrapes exitosos por target en el último minuto y que la métrica parta de cero. Usa las consultas de las reglas y selecciona `api-transacciones`. Consulta cada 5 s: hasta 45 s para observar un valor estrictamente superior al umbral y hasta 120 s para confirmar un cero real en la recuperación. Un valor ausente o no finito no cuenta como cero. El script comprueba las métricas; verifica **FIRING** y **RESOLVED** de ambos incidentes en el chat de Telegram.
 
-```powershell
-docker compose config --quiet
-docker compose up --build --wait
-docker compose ps
+## 14. Despliegue en AWS EC2
+
+### Preparar la instancia
+
+1. Selecciona Ubuntu Server en una instancia **x86_64** con recursos suficientes; se recomiendan **4 GB de RAM** para el laboratorio.
+2. En el **Security Group**, permite entrada **TCP 22** solo desde la IP pública del administrador (por ejemplo, `IP_PUBLICA_ADMIN/32`). No abras `3000`, `5000`, `5001`, `5432` ni `9090`. Permite la salida necesaria para resolución DNS, descargas por HTTPS (`443`), repositorios Ubuntu que usen HTTP (`80`), GitHub por SSH (`22`) y Telegram por HTTPS.
+3. Guarda el archivo privado `.pem` fuera del repositorio. En Linux aplica `chmod 600 "RUTA_CLAVE.pem"`; en Windows limita los permisos de lectura a tu cuenta. Abre una sesión como `ubuntu`:
+
+```console
+ssh -i "RUTA_CLAVE.pem" ubuntu@IP_PUBLICA_EC2
 ```
 
-Compose espera el healthcheck de PostgreSQL antes de arrancar los microservicios. Si los puertos locales `5000` o `5001` están ocupados, identifica primero qué contenedores los usan.
+### Instalar Docker desde el repositorio APT oficial
 
-| Volumen | Datos que conserva al recrear los contenedores |
-| --- | --- |
-| `postgres_data` | Bases, roles y tablas de Identidad y Transacciones. |
-| `prometheus_data` | Series temporales almacenadas en `/prometheus`, con una retención de 7 días. |
-| `grafana_data` | Usuarios, dashboard, reglas y configuración de notificaciones en `/var/lib/grafana`. El dashboard y las reglas se aprovisionan desde los archivos versionados. |
+En la sesión SSH de Ubuntu:
 
-La imagen oficial de PostgreSQL ejecuta `postgres/init.sql` **solo al inicializar un volumen vacío**. Editar SQL o las contraseñas de PostgreSQL en `.env` no actualiza un volumen inicializado. Si la primera inicialización falla y el volumen queda incompleto, inspecciona el volumen antes de volver a iniciar. Conserva el nombre del proyecto de Compose para seguir usando sus volúmenes. **`docker compose down -v` elimina los volúmenes y sus datos.**
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl git openssl
+sudo install -m 0755 -d /etc/apt/keyrings
+sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
 
-Con PostgreSQL ya activo y saludable, se pueden reconstruir y actualizar solo los dos microservicios:
+. /etc/os-release
+sudo tee /etc/apt/sources.list.d/docker.sources >/dev/null <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: ${UBUNTU_CODENAME:-$VERSION_CODENAME}
+Components: stable
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
 
-```powershell
-docker compose build servicio-identidad api-transacciones
-docker compose up -d --no-deps --wait servicio-identidad api-transacciones
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo systemctl enable --now docker
+sudo docker compose version
 ```
 
-El primer comando solo construye imágenes. El segundo aplica las imágenes nuevas a los dos microservicios sin recrear PostgreSQL ni eliminar su volumen.
+### Clonar y configurar
 
-## Pruebas unitarias
+Genera en EC2 una clave distinta de la `.pem` de acceso:
 
-Desde PowerShell, con las imágenes construidas. Los archivos de prueba se montan en modo de solo lectura; `--network none` deja las pruebas aisladas. Usan mocks y datos ficticios sin montar `.env`.
+```bash
+ssh-keygen -t ed25519 -f "$HOME/.ssh/fintech_github" -C "fintech-ec2"
+cat "$HOME/.ssh/fintech_github.pub"
+```
+
+Agrega solo la clave **pública** en **GitHub → Settings → Deploy keys → Add deploy key**, dejando **Allow write access** desmarcado. Si protegiste la clave con una frase de paso, inicia el agente con `eval "$(ssh-agent -s)"` y cárgala con `ssh-add "$HOME/.ssh/fintech_github"`. Comprueba la [huella SSH publicada por GitHub](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints) antes de aceptar un host nuevo.
+
+Instala desde `main`, que contendrá la versión de entrega **después del merge**. Sustituye `ORGANIZACION/REPOSITORIO` por la ruta del proyecto:
+
+```bash
+GIT_SSH_COMMAND="ssh -i \"$HOME/.ssh/fintech_github\" -o IdentitiesOnly=yes" \
+  git clone --branch main git@github.com:ORGANIZACION/REPOSITORIO.git fintech
+cd fintech
+```
+
+Para una instalación nueva, genera `.env` a partir de `.env.example`. Cada llamada a `openssl` produce un secreto distinto. El bloque no imprime los valores y se niega a sobrescribir un `.env` existente:
+
+```bash
+(
+  set -eu
+  set -o noclobber
+  umask 077
+  exec 3> .env || exit 1
+  while IFS= read -r linea || [ -n "$linea" ]; do
+    linea=${linea%$'\r'}
+    variable=${linea%%=*}
+    case "$variable" in
+      JWT_SECRET|POSTGRES_PASSWORD|IDENTIDAD_DB_PASSWORD|TRANSACCIONES_DB_PASSWORD|TEST_ADMIN_PASSWORD|TEST_CLIENTE_PASSWORD|GF_SECURITY_ADMIN_PASSWORD)
+        secreto="$(openssl rand -hex 32)"
+        printf '%s=%s\n' "$variable" "$secreto"
+        ;;
+      *) printf '%s\n' "$linea" ;;
+    esac
+  done < .env.example >&3
+  chmod 600 .env
+)
+```
+
+Valida, descarga las imágenes base de los servicios externos, construye los microservicios e inicia los cinco contenedores:
+
+```bash
+sudo docker compose config --quiet
+sudo docker compose pull postgres prometheus grafana
+sudo docker compose build
+sudo docker compose up -d --wait --wait-timeout 180
+sudo docker compose ps
+```
+
+Aplica la configuración manual de Telegram en esta instancia y ejecuta la opción `5` del simulador cuando los targets estén `UP` y exista un minuto de muestras.
+
+### Acceso remoto con túneles SSH
+
+Ejecuta este comando en **PowerShell de Windows** o en una **terminal de Linux** en el equipo administrador. Mantén abierta la sesión:
+
+```console
+ssh -i "RUTA_CLAVE.pem" -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L 127.0.0.1:3000:127.0.0.1:3000 -L 127.0.0.1:9090:127.0.0.1:9090 ubuntu@IP_PUBLICA_EC2
+```
+
+Abre `http://127.0.0.1:3000` para Grafana y `http://127.0.0.1:9090` para Prometheus. Si los puertos locales están ocupados, cambia solo el puerto local de cada `-L`: `127.0.0.1:13000:127.0.0.1:3000` y `127.0.0.1:19090:127.0.0.1:9090`. En ese caso usa `http://127.0.0.1:13000` y `http://127.0.0.1:19090`. El Security Group y los puertos remotos quedan iguales.
+
+## 15. Pruebas unitarias y de integración
+
+El repositorio define **113 métodos de prueba**: **41** de Identidad, **46** de Transacciones y **26** del simulador. Este recuento describe las pruebas definidas. Los comandos ejecutan casos con datos ficticios, sin red ni credenciales reales.
+
+### Unitarias en Windows (PowerShell)
+
+Con las imágenes de los microservicios construidas, desde la raíz:
 
 ```powershell
 $auth = (Resolve-Path ./servicio-identidad/test_auth.py).Path
@@ -430,58 +421,90 @@ docker run --rm --network none `
     --mount "type=bind,source=$dbTransacciones,target=/app/test_database.py,readonly" `
     --mount "type=bind,source=$metricsTransacciones,target=/app/test_metrics.py,readonly" `
     fintech-transacciones:db python -m unittest -v test_api test_database test_metrics
+
+py -3.11 -m unittest discover -s scripts -p test_simulador.py -v
 ```
 
-## Pruebas de integración con PostgreSQL
+La última prueba usa Python local y mocks, sin conectarse a los servicios.
 
-Ejecuta estas comprobaciones sobre tu entorno de laboratorio. Primero verifica las dos cuentas iniciales sin consultar sus hashes:
+### Unitarias en Ubuntu o EC2 (Bash)
 
-```powershell
-docker compose exec -T postgres psql -X -U postgres -d identidad_db -c 'SELECT id, username, role FROM usuarios ORDER BY username;'
+```bash
+sudo docker run --rm --network none \
+  --mount "type=bind,source=$PWD/servicio-identidad/test_auth.py,target=/app/test_auth.py,readonly" \
+  --mount "type=bind,source=$PWD/servicio-identidad/test_database.py,target=/app/test_database.py,readonly" \
+  --mount "type=bind,source=$PWD/servicio-identidad/test_metrics.py,target=/app/test_metrics.py,readonly" \
+  fintech-identidad:db python -m unittest -v test_auth test_database test_metrics
+
+sudo docker run --rm --network none \
+  --mount "type=bind,source=$PWD/api-transacciones/test_api.py,target=/app/test_api.py,readonly" \
+  --mount "type=bind,source=$PWD/api-transacciones/test_database.py,target=/app/test_database.py,readonly" \
+  --mount "type=bind,source=$PWD/api-transacciones/test_metrics.py,target=/app/test_metrics.py,readonly" \
+  fintech-transacciones:db python -m unittest -v test_api test_database test_metrics
+
+sudo docker run --rm \
+  --network none \
+  --mount "type=bind,source=$PWD/scripts,target=/scripts,readonly" \
+  --entrypoint python \
+  fintech-identidad:db \
+  -m unittest discover -s /scripts -p test_simulador.py -v
 ```
 
-Obtén un JWT de Identidad, verifícalo y registra un pago simulado:
+### Integración en el laboratorio
 
-```powershell
-$identidad = 'http://127.0.0.1:5000'
-$transacciones = 'http://127.0.0.1:5001'
-Invoke-RestMethod "$identidad/health"
-Invoke-RestMethod "$transacciones/health"
+1. Confirma los dos `/health` y los targets `UP`. Ejecuta la opción `1` del simulador y copia el **UUID** que muestra. El flujo autentica al cliente, verifica el JWT y registra un pago.
+2. Consulta los usuarios, los permisos de conexión y el pago de prueba. En PowerShell, quita `sudo` y une las líneas separadas por `\` (sin la barra). Sustituye `UUID_DEL_PAGO` por el UUID obtenido:
 
-$cuenta = Get-Credential -Message 'Ingresa una cuenta del Servicio de Identidad'
-$loginBody = @{
-    username = $cuenta.UserName
-    password = $cuenta.GetNetworkCredential().Password
-} | ConvertTo-Json
-$login = Invoke-RestMethod -Method Post -Uri "$identidad/auth/login" `
-    -ContentType 'application/json' -Body $loginBody
-$authHeaders = @{ Authorization = "Bearer $($login.access_token)" }
+```bash
+sudo docker compose exec -T postgres psql -X -U postgres -d identidad_db \
+  -c 'SELECT id, username, role FROM usuarios ORDER BY username;'
 
-Invoke-RestMethod "$identidad/auth/verify" -Headers $authHeaders
-$pago = Invoke-RestMethod -Method Post -Uri "$transacciones/api/pagos" `
-    -Headers $authHeaders -ContentType 'application/json' -Body '{"monto":50.00,"moneda":"USD"}'
-$idPago = [guid]$pago.id_transaccion
-docker compose exec -T postgres psql -X -U postgres -d transacciones_db `
-    -c "SELECT id, usuario, monto, moneda, fecha FROM transacciones WHERE id = '$idPago';"
-```
-
-Comprueba que solo el rol correspondiente tiene `CONNECT` en cada base. Se espera `t | f` para `identidad_app` y `f | t` para `transacciones_app`:
-
-```powershell
-docker compose exec -T postgres psql -X -U postgres -d postgres -c "
+sudo docker compose exec -T postgres psql -X -U postgres -d postgres -c "
 SELECT rolname,
        has_database_privilege(rolname, 'identidad_db', 'CONNECT') AS identidad,
        has_database_privilege(rolname, 'transacciones_db', 'CONNECT') AS transacciones
 FROM pg_roles WHERE rolname IN ('identidad_app', 'transacciones_app') ORDER BY rolname;"
+
+sudo docker compose exec -T postgres psql -X -U postgres -d transacciones_db \
+  -c "SELECT id, usuario, monto, moneda, fecha FROM transacciones WHERE id = 'UUID_DEL_PAGO'::uuid;"
 ```
 
-Para verificar persistencia, reinicia Identidad y repite la consulta de usuarios: los ID y roles deben coincidir y no deben aparecer duplicados. Después recrea los contenedores del proyecto conservando el volumen y consulta de nuevo ambas tablas. El mismo UUID debe seguir presente:
+   Se espera que `identidad_app` solo tenga `CONNECT` a Identidad y `transacciones_app` solo a Transacciones. Para verificar persistencia durante una ventana de mantenimiento del laboratorio, detén y reanuda Compose como se indica abajo; repite las consultas y comprueba que no se duplicaron usuarios y que persiste el mismo UUID.
+3. Para verificar incidentes y notificaciones, configura el contacto y la política, ejecuta la opción `5` y contrasta en Grafana y Telegram los estados **FIRING** y **RESOLVED** de cada incidente. El botón **Test** del contacto no comprueba ese enrutamiento.
+
+## 16. Seguridad
+
+- Las contraseñas de las cuentas de prueba se guardan como hashes. Los JWT están firmados, tienen expiración y se validan antes de aplicar los permisos por rol.
+- El SQL está parametrizado y los roles de PostgreSQL están restringidos a sus bases y tablas. Los datos se almacenan en volúmenes persistentes.
+- Los puertos publicados están vinculados a localhost y PostgreSQL no publica puertos. El Security Group permite solo SSH desde la IP autorizada; Grafana exige autenticación, sin acceso anónimo ni registro público.
+- Conserva `.env` con permisos `600` en Ubuntu y las claves privadas fuera del repositorio. No compartas contraseñas, JWT, tokens de Telegram ni Chat IDs en capturas, exportaciones o Git.
+- La Deploy Key de GitHub es independiente de la clave de acceso EC2 y tiene permiso de **solo lectura**. Restringe el acceso a respaldos y evidencias locales.
+
+## 17. Administración, detención y recuperación del sistema
+
+Desde la raíz del mismo proyecto en EC2, usa `stop` para conservar los contenedores y volúmenes. Para reanudar:
+
+```bash
+sudo docker compose stop
+sudo docker compose up -d --wait
+sudo docker compose ps
+```
+
+**`docker compose down -v` elimina los volúmenes y sus datos.** Conserva el nombre del proyecto de Compose y la configuración con la que se inicializaron sus volúmenes. Usa `sudo docker compose logs --tail=80` para diagnosticar el arranque y verifica `/health` y los targets después de reanudar.
+
+Al detener y volver a iniciar EC2, la IP pública puede cambiar. Actualiza el destino de SSH y de los túneles si corresponde. Ejecuta de nuevo **`sudo docker compose up -d --wait`** después de iniciar la instancia: no todos los servicios tienen una política explícita de reinicio. El almacenamiento **EBS puede seguir generando cargos** aunque la instancia esté detenida.
+
+Para aplicar cambios de aprovisionamiento recreando solo Grafana, usa `sudo docker compose up -d --no-deps --force-recreate grafana`. Si PostgreSQL ya está saludable, puedes reconstruir únicamente los microservicios con `sudo docker compose build servicio-identidad api-transacciones` y aplicar las imágenes con `sudo docker compose up -d --no-deps --wait servicio-identidad api-transacciones`.
+
+Validación opcional de Prometheus desde PowerShell, sin levantar el servicio:
 
 ```powershell
-docker compose restart servicio-identidad
-docker compose exec -T postgres psql -X -U postgres -d identidad_db -c 'SELECT id, username, role FROM usuarios ORDER BY username;'
-docker compose up -d --force-recreate --wait
-docker compose exec -T postgres psql -X -U postgres -d identidad_db -c 'SELECT id, username, role FROM usuarios ORDER BY username;'
-docker compose exec -T postgres psql -X -U postgres -d transacciones_db `
-    -c "SELECT id, usuario, monto, moneda, fecha FROM transacciones WHERE id = '$idPago';"
+$promConfig = (Resolve-Path ./prometheus/prometheus.yml).Path
+docker run --rm --network none --tmpfs /prometheus --entrypoint /bin/promtool `
+    --mount "type=bind,source=$promConfig,target=/etc/prometheus/prometheus.yml,readonly" `
+    prom/prometheus:v3.17.0 check config /etc/prometheus/prometheus.yml
 ```
+
+## 18. Alcance y limitaciones
+
+El sistema es un laboratorio académico con pagos simulados, no una plataforma financiera productiva. Utiliza una sola instancia EC2, un servidor PostgreSQL y un worker por microservicio. No ofrece alta disponibilidad, balanceo de carga, revocación inmediata de JWT, refresh tokens ni registro público de usuarios. La ruta de latencia ocupa el único worker de Transacciones mientras dura la espera.
