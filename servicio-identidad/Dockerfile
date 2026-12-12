@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && groupadd --system identidad \
     && useradd --system --gid identidad identidad
 
-COPY app.py auth.py database.py ./
+COPY app.py auth.py database.py metricas.py ./
 
 USER identidad
 EXPOSE 5000

@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && groupadd --system transacciones \
     && useradd --system --gid transacciones transacciones
 
-COPY app.py auth.py database.py ./
+COPY app.py auth.py database.py metricas.py ./
 
 USER transacciones
 EXPOSE 5001

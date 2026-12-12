@@ -1,17 +1,18 @@
 # Sistema Distribuido con Identidad JWT y Alertas Automáticas de Incidentes en AWS
 
-Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 3.1**, el Servicio de Identidad guarda los usuarios y la API de Transacciones registra los pagos simulados en PostgreSQL. La instrumentación de métricas, las alertas y el despliegue en AWS siguen pendientes.
+Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 4**, ambos exponen métricas HTTP en `/metrics`, y PostgreSQL conserva los usuarios y pagos simulados. La recolección con Prometheus, la visualización y las alertas con Grafana y Telegram, y el despliegue en AWS siguen pendientes.
 
 ## Tecnologías seleccionadas
 
 - **Python 3.11, Flask y Gunicorn** para ambos microservicios, con un worker por servicio.
 - **PyJWT con HS256** para la firma y validación de tokens y **Werkzeug** para los hashes de contraseñas.
 - **PostgreSQL 16 y Psycopg 3** para almacenar los datos con consultas parametrizadas.
+- **`prometheus-client`** para instrumentar y exponer métricas HTTP en ambos microservicios.
 - **Prometheus** para recolectar métricas HTTP y **Grafana OSS** para visualizarlas y evaluar reglas de alerta. Las notificaciones se enviarán por la integración nativa de Grafana con **Telegram**.
 - **Docker y Docker Compose** para ejecutar el sistema. El destino final será **Amazon EC2 con Ubuntu Server**.
 - **Git y GitHub** para el control de versiones.
 
-## Arquitectura de la etapa 3.1
+## Arquitectura de la etapa 4
 
 1. **Servicio de Identidad** (`127.0.0.1:5000`): consulta `identidad_db` para autenticar usuarios y verificar que el usuario y el rol de un JWT coincidan con los datos persistentes.
 2. **API de Transacciones** (`127.0.0.1:5001`): valida el JWT localmente con los nombres y roles configurados, y confirma los pagos simulados en `transacciones_db` antes de responder.
@@ -73,6 +74,35 @@ La API no recibe las contraseñas de las cuentas de prueba ni accede a Identidad
 
 Los endpoints protegidos usan `Authorization: Bearer <token>`. Las respuestas `401` incluyen `WWW-Authenticate: Bearer`; `403` indica que el JWT es válido pero el rol no tiene permiso. Para pagos se admite un objeto JSON con moneda `USD` y un monto numérico finito entre `0.01` y `9999999999.99`, con hasta dos decimales significativos. Por ejemplo, `1.230` se admite y `1.234` se rechaza con `400`.
 
+## Métricas HTTP (RED)
+
+El modelo **RED** observa la **tasa de peticiones** (Rate), los **errores** (Errors) y su **duración** (Duration).
+
+| Métrica | Tipo | Uso |
+| --- | --- | --- |
+| `http_requests_total` | Counter | Cuenta cada petición instrumentada una vez. Permite calcular la tasa y filtrar errores por código HTTP. |
+| `http_request_duration_seconds` | Histogram | Mide la latencia en segundos. Sus buckets permitirán calcular el percentil 95 con `histogram_quantile()`. |
+
+Ambas métricas usan `service` (`servicio-identidad` o `api-transacciones`), `method`, `endpoint` (ruta normalizada de Flask) y `status` (código HTTP como texto). Las muestras `_bucket` incluyen además `le`, el límite superior acumulado del bucket.
+
+`before_request` guarda el inicio en `flask.g` con `time.perf_counter()`. `after_request` usa el código de la respuesta final y registra la duración sin cambiar el cuerpo ni los encabezados. La medición incluye autenticación, autorización, lógica de negocio y PostgreSQL cuando corresponde. Los fallos de consulta, inserción o commit quedan como `500`, igual que el error simulado y los errores inesperados que Flask convierte en respuestas `500`.
+
+Solo se instrumentan `POST /auth/login`, `GET /auth/verify`, `POST /api/pagos`, `GET /api/error` y `GET /api/lento`. `/metrics` y `/health` quedan fuera, incluso cuando el healthcheck devuelve `503`. El endpoint `GET /metrics` no requiere JWT ni consulta PostgreSQL. La exposición no incluye datos de usuarios o pagos, parámetros de consulta, IP ni secretos.
+
+Cada instancia de Flask tiene su propio registro. Las series esperadas del contador se publican en cero desde el arranque para que Prometheus pueda calcular posteriormente incrementos con `increase()`. El histograma empieza a publicar muestras después de la primera observación de cada combinación de etiquetas. Las métricas viven en el proceso de Gunicorn (un worker) y se reinician con él; los usuarios y pagos permanecen en el volumen `postgres_data`.
+
+```powershell
+curl.exe http://127.0.0.1:5000/metrics
+curl.exe http://127.0.0.1:5001/metrics
+```
+
+Ejemplo de exposición:
+
+```text
+http_requests_total{endpoint="/api/error",method="GET",service="api-transacciones",status="500"} 0.0
+http_request_duration_seconds_bucket{endpoint="/api/lento",le="4.0",method="GET",service="api-transacciones",status="200"} 1.0
+```
+
 ## Variables de entorno y Docker Compose
 
 Configura manualmente el `.env` local de la raíz con `.env.example` como referencia. Sustituye los secretos ficticios y usa tres contraseñas distintas para PostgreSQL. Compose pasa a cada contenedor únicamente las variables que necesita.
@@ -100,6 +130,15 @@ Compose espera el healthcheck de PostgreSQL antes de arrancar los microservicios
 
 El volumen nombrado `postgres_data` conserva las bases, los roles y las tablas entre reinicios o recreaciones. La imagen oficial ejecuta `postgres/init.sql` **solo al inicializar un volumen vacío**. Editar SQL o las contraseñas de PostgreSQL en `.env` no actualiza un volumen inicializado. Si la primera inicialización falla y el volumen queda incompleto, inspecciona el volumen antes de volver a iniciar. **`docker compose down -v` elimina el volumen y sus datos.**
 
+Con PostgreSQL ya activo y saludable, se pueden reconstruir y actualizar solo los dos microservicios:
+
+```powershell
+docker compose build servicio-identidad api-transacciones
+docker compose up -d --no-deps --wait servicio-identidad api-transacciones
+```
+
+El primer comando solo construye imágenes. El segundo aplica las imágenes nuevas a los dos microservicios sin recrear PostgreSQL ni eliminar su volumen.
+
 ## Pruebas unitarias
 
 Desde PowerShell, con las imágenes construidas. Los archivos de prueba se montan en modo de solo lectura; `--network none` deja las pruebas aisladas. Usan mocks y datos ficticios sin montar `.env`.
@@ -107,11 +146,21 @@ Desde PowerShell, con las imágenes construidas. Los archivos de prueba se monta
 ```powershell
 $auth = (Resolve-Path ./servicio-identidad/test_auth.py).Path
 $dbIdentidad = (Resolve-Path ./servicio-identidad/test_database.py).Path
-docker run --rm --network none --mount "type=bind,source=$auth,target=/app/test_auth.py,readonly" --mount "type=bind,source=$dbIdentidad,target=/app/test_database.py,readonly" fintech-identidad:db python -m unittest -v test_auth test_database
+$metricsIdentidad = (Resolve-Path ./servicio-identidad/test_metrics.py).Path
+docker run --rm --network none `
+    --mount "type=bind,source=$auth,target=/app/test_auth.py,readonly" `
+    --mount "type=bind,source=$dbIdentidad,target=/app/test_database.py,readonly" `
+    --mount "type=bind,source=$metricsIdentidad,target=/app/test_metrics.py,readonly" `
+    fintech-identidad:db python -m unittest -v test_auth test_database test_metrics
 
 $api = (Resolve-Path ./api-transacciones/test_api.py).Path
 $dbTransacciones = (Resolve-Path ./api-transacciones/test_database.py).Path
-docker run --rm --network none --mount "type=bind,source=$api,target=/app/test_api.py,readonly" --mount "type=bind,source=$dbTransacciones,target=/app/test_database.py,readonly" fintech-transacciones:db python -m unittest -v test_api test_database
+$metricsTransacciones = (Resolve-Path ./api-transacciones/test_metrics.py).Path
+docker run --rm --network none `
+    --mount "type=bind,source=$api,target=/app/test_api.py,readonly" `
+    --mount "type=bind,source=$dbTransacciones,target=/app/test_database.py,readonly" `
+    --mount "type=bind,source=$metricsTransacciones,target=/app/test_metrics.py,readonly" `
+    fintech-transacciones:db python -m unittest -v test_api test_database test_metrics
 ```
 
 ## Pruebas de integración con PostgreSQL

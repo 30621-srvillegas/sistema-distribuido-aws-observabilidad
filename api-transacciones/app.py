@@ -9,6 +9,7 @@ from flask import Flask, g, jsonify, request
 
 import database
 from auth import AUDIENCE, load_settings, require_roles
+from metricas import configurar_metricas
 
 MAX_AMOUNT = Decimal("9999999999.99")
 CENT = Decimal("0.01")
@@ -18,6 +19,11 @@ def create_app():
     app = Flask(__name__)
     secret, user_roles = load_settings()
     db_settings = database.load_settings()
+    configurar_metricas(app, AUDIENCE, {
+        ("POST", "/api/pagos"): ("200", "400", "401", "403", "500"),
+        ("GET", "/api/error"): ("401", "403", "500"),
+        ("GET", "/api/lento"): ("200", "401", "403", "500"),
+    })
 
     @app.post("/api/pagos")
     @require_roles(secret, user_roles, "admin", "cliente")

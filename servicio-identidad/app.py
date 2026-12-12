@@ -7,6 +7,7 @@ from werkzeug.security import generate_password_hash
 
 import database
 from auth import ISSUER, authenticate, issue_token, load_settings, valid_username, verify_token
+from metricas import configurar_metricas
 
 BEARER_HEADER = re.compile(
     r"Bearer +([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)",
@@ -23,6 +24,10 @@ def create_app():
     except psycopg.Error:
         raise RuntimeError("No se pudieron inicializar los usuarios en PostgreSQL.") from None
     dummy_hash = generate_password_hash(token_hex(32))
+    configurar_metricas(app, ISSUER, {
+        ("POST", "/auth/login"): ("200", "400", "401", "500"),
+        ("GET", "/auth/verify"): ("200", "401", "500"),
+    })
 
     @app.errorhandler(psycopg.Error)
     def database_error(_error):
