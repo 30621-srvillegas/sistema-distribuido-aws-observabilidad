@@ -1,6 +1,6 @@
 # Sistema Distribuido con Identidad JWT y Alertas Automáticas de Incidentes en AWS
 
-Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 4**, ambos exponen métricas HTTP en `/metrics`, y PostgreSQL conserva los usuarios y pagos simulados. La recolección con Prometheus, la visualización y las alertas con Grafana y Telegram, y el despliegue en AWS siguen pendientes.
+Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 5**, Docker Compose incorpora Prometheus para recolectar las métricas HTTP y Grafana OSS para consultarlas mediante una fuente de datos aprovisionada. PostgreSQL conserva los usuarios y pagos simulados. El dashboard RED definitivo, las alertas, Telegram, los scripts de simulación y el despliegue en AWS siguen pendientes.
 
 ## Tecnologías seleccionadas
 
@@ -8,15 +8,21 @@ Proyecto académico que simula una fintech con dos microservicios independientes
 - **PyJWT con HS256** para la firma y validación de tokens y **Werkzeug** para los hashes de contraseñas.
 - **PostgreSQL 16 y Psycopg 3** para almacenar los datos con consultas parametrizadas.
 - **`prometheus-client`** para instrumentar y exponer métricas HTTP en ambos microservicios.
-- **Prometheus** para recolectar métricas HTTP y **Grafana OSS** para visualizarlas y evaluar reglas de alerta. Las notificaciones se enviarán por la integración nativa de Grafana con **Telegram**.
+- **Prometheus 3.17.0** para recolectar métricas HTTP y **Grafana OSS 13.4.0** para consultarlas con PromQL.
 - **Docker y Docker Compose** para ejecutar el sistema. El destino final será **Amazon EC2 con Ubuntu Server**.
 - **Git y GitHub** para el control de versiones.
 
-## Arquitectura de la etapa 4
+## Arquitectura de la etapa 5
 
-1. **Servicio de Identidad** (`127.0.0.1:5000`): consulta `identidad_db` para autenticar usuarios y verificar que el usuario y el rol de un JWT coincidan con los datos persistentes.
-2. **API de Transacciones** (`127.0.0.1:5001`): valida el JWT localmente con los nombres y roles configurados, y confirma los pagos simulados en `transacciones_db` antes de responder.
-3. **PostgreSQL** (`postgres:5432`): un único contenedor con dos bases independientes. Ambos microservicios se conectan por la red privada de Compose. El puerto de PostgreSQL no se publica en el host.
+Los cinco contenedores se comunican por la red de Compose. Los puertos publicados solo son accesibles desde el host local.
+
+| Servicio | Puerto interno | Puerto publicado | Responsabilidad |
+| --- | --- | --- | --- |
+| `postgres` | `5432` | Sin publicar | Aloja las bases independientes de Identidad y Transacciones. |
+| `servicio-identidad` | `5000` | `127.0.0.1:5000` | Autentica y verifica JWT consultando `identidad_db`. |
+| `api-transacciones` | `5001` | `127.0.0.1:5001` | Valida JWT localmente y registra los pagos simulados en `transacciones_db`. |
+| `prometheus` | `9090` | `127.0.0.1:9090` | Recolecta `/metrics` y conserva el historial de series temporales. |
+| `grafana` | `3000` | `127.0.0.1:3000` | Consulta Prometheus desde Explore mediante la fuente aprovisionada. |
 
 | Base y tabla | Esquema | Permisos de aplicación |
 | --- | --- | --- |
@@ -31,15 +37,16 @@ Las columnas son obligatorias. Cada rol de aplicación solo puede conectarse a s
 .
 ├── .env.example           # Variables de entorno con valores ficticios
 ├── .gitignore             # Exclusiones de Git para secretos y archivos locales
-├── docker-compose.yml     # PostgreSQL y los dos microservicios
+├── docker-compose.yml     # PostgreSQL, los microservicios, Prometheus y Grafana
 ├── README.md
 ├── postgres/init.sql      # Roles, bases, tablas y permisos
 ├── servicio-identidad/    # Servicio de autenticación y JWT implementado
 ├── api-transacciones/     # API protegida de transacciones simuladas
-├── prometheus/            # Configuración futura de recolección de métricas
+├── prometheus/
+│   └── prometheus.yml     # Trabajos de recolección y retención de métricas
 ├── grafana/
-│   ├── provisioning/      # Configuración futura de aprovisionamiento
-│   └── dashboards/        # Tableros de observabilidad
+│   ├── provisioning/datasources/prometheus.yml
+│   └── dashboards/        # Reservado para el dashboard RED
 └── scripts/               # Scripts de simulación de incidentes
 ```
 
@@ -103,6 +110,56 @@ http_requests_total{endpoint="/api/error",method="GET",service="api-transaccione
 http_request_duration_seconds_bucket{endpoint="/api/lento",le="4.0",method="GET",service="api-transacciones",status="200"} 1.0
 ```
 
+## Prometheus y Grafana
+
+Compose fija las imágenes oficiales `prom/prometheus:v3.17.0` y `grafana/grafana:13.4.0`, ambas disponibles para `linux/amd64`.
+
+Prometheus lee `prometheus/prometheus.yml` en modo de solo lectura. Recolecta métricas de estos dos trabajos estáticos cada **5 segundos**, con un tiempo máximo de **4,5 segundos** por recolección (`4500ms`) y un intervalo de evaluación de **10 segundos**:
+
+| Trabajo | URL interna |
+| --- | --- |
+| `servicio-identidad` | `http://servicio-identidad:5000/metrics` |
+| `api-transacciones` | `http://api-transacciones:5001/metrics` |
+
+Las métricas conservan las etiquetas emitidas por los microservicios. Prometheus añade `job` para identificar el trabajo de recolección. Por ahora no hay reglas de alerta.
+
+Al arrancar, Grafana lee `grafana/provisioning/datasources/prometheus.yml` y registra **Prometheus** como fuente predeterminada, con UID `prometheus` y edición deshabilitada. Las consultas se envían desde Grafana a `http://prometheus:9090` mediante su proxy, usando `POST` y un intervalo mínimo de `5s`. El acceso anónimo y el registro público de usuarios están deshabilitados.
+
+### Validar y arrancar solo la observabilidad
+
+Desde la raíz del repositorio, configura `GF_SECURITY_ADMIN_USER` y `GF_SECURITY_ADMIN_PASSWORD` en tu `.env` local. Usa una contraseña propia; estas variables crean la cuenta administrativa inicial de Grafana cuando su volumen está vacío.
+
+```powershell
+docker compose config --quiet
+$promConfig = (Resolve-Path ./prometheus/prometheus.yml).Path
+docker run --rm --network none --tmpfs /prometheus --entrypoint /bin/promtool `
+    --mount "type=bind,source=$promConfig,target=/etc/prometheus/prometheus.yml,readonly" `
+    prom/prometheus:v3.17.0 check config /etc/prometheus/prometheus.yml
+```
+
+Con los tres servicios anteriores ya en marcha, este comando inicia únicamente Prometheus y Grafana:
+
+```powershell
+docker compose up -d --no-deps prometheus grafana
+docker compose ps
+```
+
+1. Abre [Prometheus](http://127.0.0.1:9090) y entra a [Targets](http://127.0.0.1:9090/targets). Tras las primeras recolecciones, los trabajos `servicio-identidad` y `api-transacciones` deben aparecer como `UP`.
+2. Abre [Grafana](http://127.0.0.1:3000), inicia sesión con el usuario administrativo y abre **Explore**. Selecciona la fuente **Prometheus**, ejecuta la consulta `up` de abajo y comprueba que devuelve dos series con valor `1`.
+
+### Consultas PromQL
+
+```promql
+up{job=~"servicio-identidad|api-transacciones"}
+sum by (service) (http_requests_total)
+sum by (service, status) (http_requests_total)
+sum by (service) (increase(http_requests_total{status=~"401|403"}[1m]))
+sum by (service) (increase(http_requests_total{status="500"}[1m]))
+histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket[5m])))
+```
+
+Las dos consultas sobre `http_requests_total` sin `increase()` muestran contadores acumulados. `increase()` estima el incremento dentro de la ventana temporal y puede devolver valores decimales. El p95 necesita peticiones que generen observaciones del histograma y suficientes muestras recolectadas en la ventana de cinco minutos; al inicio puede no haber un resultado útil.
+
 ## Variables de entorno y Docker Compose
 
 Configura manualmente el `.env` local de la raíz con `.env.example` como referencia. Sustituye los secretos ficticios y usa tres contraseñas distintas para PostgreSQL. Compose pasa a cada contenedor únicamente las variables que necesita.
@@ -115,8 +172,9 @@ Configura manualmente el `.env` local de la raíz con `.env.example` como refere
 | `JWT_EXPIRATION_MINUTES` | Entero positivo para Identidad. La plantilla propone `15`. |
 | `TEST_ADMIN_USERNAME`, `TEST_CLIENTE_USERNAME` | Nombres distintos, con hasta 100 caracteres. Se comparten entre los microservicios. |
 | `TEST_ADMIN_PASSWORD`, `TEST_CLIENTE_PASSWORD` | Contraseñas iniciales de las cuentas de prueba. Solo se pasan a Identidad. |
+| `GF_SECURITY_ADMIN_USER`, `GF_SECURITY_ADMIN_PASSWORD` | Usuario y contraseña iniciales de administración. Solo se pasan a Grafana. |
 
-Compose proporciona `DB_HOST=postgres`, `DB_PORT=5432` y el `DB_NAME`, `DB_USER` y `DB_PASSWORD` propios de cada microservicio. Las variables de Grafana de la plantilla no intervienen en esta etapa.
+Compose proporciona `DB_HOST=postgres`, `DB_PORT=5432` y el `DB_NAME`, `DB_USER` y `DB_PASSWORD` propios de cada microservicio.
 
 Desde la raíz del repositorio:
 
@@ -128,7 +186,13 @@ docker compose ps
 
 Compose espera el healthcheck de PostgreSQL antes de arrancar los microservicios. Si los puertos locales `5000` o `5001` están ocupados, identifica primero qué contenedores los usan.
 
-El volumen nombrado `postgres_data` conserva las bases, los roles y las tablas entre reinicios o recreaciones. La imagen oficial ejecuta `postgres/init.sql` **solo al inicializar un volumen vacío**. Editar SQL o las contraseñas de PostgreSQL en `.env` no actualiza un volumen inicializado. Si la primera inicialización falla y el volumen queda incompleto, inspecciona el volumen antes de volver a iniciar. **`docker compose down -v` elimina el volumen y sus datos.**
+| Volumen | Datos que conserva al recrear los contenedores |
+| --- | --- |
+| `postgres_data` | Bases, roles y tablas de Identidad y Transacciones. |
+| `prometheus_data` | Series temporales almacenadas en `/prometheus`, con una retención de 7 días. |
+| `grafana_data` | Usuarios y configuración en `/var/lib/grafana`, incluidos futuros dashboards y alertas. |
+
+La imagen oficial de PostgreSQL ejecuta `postgres/init.sql` **solo al inicializar un volumen vacío**. Editar SQL o las contraseñas de PostgreSQL en `.env` no actualiza un volumen inicializado. Si la primera inicialización falla y el volumen queda incompleto, inspecciona el volumen antes de volver a iniciar. Conserva el nombre del proyecto de Compose para seguir usando sus volúmenes. **`docker compose down -v` elimina los volúmenes y sus datos.**
 
 Con PostgreSQL ya activo y saludable, se pueden reconstruir y actualizar solo los dos microservicios:
 
