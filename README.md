@@ -1,6 +1,6 @@
 # Sistema Distribuido con Identidad JWT y Alertas Automáticas de Incidentes en AWS
 
-Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 6**, Grafana OSS aprovisiona el dashboard **Fintech - Observabilidad RED** a partir de archivos versionados. Prometheus recolecta las métricas HTTP y PostgreSQL conserva los usuarios y pagos simulados. Las alertas automáticas, Telegram, los scripts de simulación y el despliegue en AWS siguen pendientes.
+Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 7**, Grafana OSS aprovisiona el dashboard **Fintech - Observabilidad RED** y dos reglas automáticas de alerta a partir de archivos versionados. La entrega a Telegram se configura manualmente en Grafana. El script automatizado de simulación y el despliegue en AWS siguen pendientes.
 
 ## Tecnologías seleccionadas
 
@@ -12,7 +12,7 @@ Proyecto académico que simula una fintech con dos microservicios independientes
 - **Docker y Docker Compose** para ejecutar el sistema. El destino final será **Amazon EC2 con Ubuntu Server**.
 - **Git y GitHub** para el control de versiones.
 
-## Arquitectura de la etapa 6
+## Arquitectura de la etapa 7
 
 Los cinco contenedores se comunican por la red de Compose. Los puertos publicados solo son accesibles desde el host local.
 
@@ -22,7 +22,7 @@ Los cinco contenedores se comunican por la red de Compose. Los puertos publicado
 | `servicio-identidad` | `5000` | `127.0.0.1:5000` | Autentica y verifica JWT consultando `identidad_db`. |
 | `api-transacciones` | `5001` | `127.0.0.1:5001` | Valida JWT localmente y registra los pagos simulados en `transacciones_db`. |
 | `prometheus` | `9090` | `127.0.0.1:9090` | Recolecta `/metrics` y conserva el historial de series temporales. |
-| `grafana` | `3000` | `127.0.0.1:3000` | Visualiza las métricas en el dashboard RED y permite consultarlas desde Explore. |
+| `grafana` | `3000` | `127.0.0.1:3000` | Visualiza el dashboard RED, permite consultas desde Explore y evalúa las reglas de alerta. |
 
 | Base y tabla | Esquema | Permisos de aplicación |
 | --- | --- | --- |
@@ -47,6 +47,7 @@ Las columnas son obligatorias. Cada rol de aplicación solo puede conectarse a s
 ├── grafana/
 │   ├── provisioning/datasources/prometheus.yml
 │   ├── provisioning/dashboards/dashboards.yml
+│   ├── provisioning/alerting/rules.yml
 │   └── dashboards/fintech-red.json
 └── scripts/               # Scripts de simulación de incidentes
 ```
@@ -122,7 +123,7 @@ Prometheus lee `prometheus/prometheus.yml` en modo de solo lectura. Recolecta m�
 | `servicio-identidad` | `http://servicio-identidad:5000/metrics` |
 | `api-transacciones` | `http://api-transacciones:5001/metrics` |
 
-Las métricas conservan las etiquetas emitidas por los microservicios. Prometheus añade `job` para identificar el trabajo de recolección. Por ahora no hay reglas de alerta.
+Las métricas conservan las etiquetas emitidas por los microservicios. Prometheus añade `job` para identificar el trabajo de recolección. Las reglas de alerta se evalúan en Grafana.
 
 Al arrancar, Grafana lee `grafana/provisioning/datasources/prometheus.yml` y registra **Prometheus** como fuente predeterminada, con UID `prometheus` y edición deshabilitada. Las consultas se envían desde Grafana a `http://prometheus:9090` mediante su proxy, usando `POST` y un intervalo mínimo de `5s`. El acceso anónimo y el registro público de usuarios están deshabilitados.
 
@@ -169,11 +170,11 @@ El dashboard usa el UID `fintech-red` y la fuente `prometheus`. Abre por defecto
 | --- | --- |
 | Disponibilidad de Identidad y de Transacciones | Dos indicadores instantáneos: `UP` si Prometheus pudo recolectar `/metrics`, `DOWN` si el último intento falló y `SIN DATOS` si falta la serie. `UP` no confirma la disponibilidad de PostgreSQL. |
 | Peticiones por minuto | Tasa estimada de peticiones HTTP de cada servicio. |
-| Errores de seguridad (401/403) | Incremento estimado durante el último minuto. La referencia visual está en **10**; la futura alerta usará un valor estrictamente mayor que 10. |
-| Errores operativos (HTTP 500) | Incremento estimado durante el último minuto, incluidos los fallos simulados, inesperados y de PostgreSQL. La referencia visual está en **5**; la futura alerta usará un valor estrictamente mayor que 5. |
+| Errores de seguridad (401/403) | Incremento estimado durante el último minuto. La referencia visual está en **10**; la regla de seguridad evalúa ese umbral por servicio. |
+| Errores operativos (HTTP 500) | Incremento estimado durante el último minuto, incluidos los fallos simulados, inesperados y de PostgreSQL. La referencia visual está en **5**; la regla operativa evalúa ese umbral solo para Transacciones. |
 | Latencia p95 | Estimación del percentil 95 de la duración en los últimos cinco minutos, expresada en segundos. La referencia visual está en **2 s**. |
 
-Las líneas de referencia son guías del dashboard. En esta etapa todavía no se evalúan reglas de alerta.
+Las líneas de referencia son guías del dashboard. Las dos reglas se administran por separado en Grafana Alerting.
 
 ### Consultas del dashboard
 
@@ -203,6 +204,117 @@ docker compose up -d --no-deps --force-recreate grafana
 ```
 
 El comando conserva `grafana_data` y deja en ejecución los demás servicios. Inicia sesión en [Grafana](http://127.0.0.1:3000) y abre **Dashboards → Fintech → Fintech - Observabilidad RED**.
+
+## Alertas automáticas de incidentes
+
+Los microservicios exponen `/metrics`, Prometheus recolecta cada **5 s** y Grafana evalúa el grupo `fintech-incidentes` cada **10 s**. Grafana Alerting pasa las instancias a la **Notification Policy**, que puede dirigirlas al Contact Point **Telegram - Fintech** configurado desde la interfaz.
+
+| Regla | Alcance | Condición estricta |
+| --- | --- | --- |
+| `fintech-operativo` — Incidente Operativo - HTTP 500 | Solo `api-transacciones` | **Más de 5** respuestas `500` en 1 minuto. |
+| `fintech-seguridad` — Incidente de Seguridad - HTTP 401/403 | Una instancia independiente por servicio | **Más de 10** respuestas `401` o `403` en 1 minuto. |
+
+Consultas instantáneas (operativa y de seguridad, respectivamente):
+
+```promql
+sum by (service) (increase(http_requests_total{service="api-transacciones",status="500"}[1m]))
+sum by (service) (increase(http_requests_total{status=~"401|403"}[1m]))
+```
+
+La consulta **A** devuelve el incremento estimado de la última ventana de un minuto. La expresión **B** (*Threshold*, `IS ABOVE`) aplica el umbral al valor sin redondear y conserva `service`. Ambas reglas tienen *Pending period* y *Keep firing for* en **0 s**. **FIRING** indica que se superó el umbral; **RESOLVED** indica el cierre de una instancia previamente activa. En una recuperación normal, el valor vuelve a ser menor o igual al umbral. Los contadores acumulados **no se reinician**: a medida que las respuestas salen de la ventana móvil, `increase()` disminuye y puede devolver decimales.
+
+Las etiquetas `severity=critical`, `project=fintech` e `incident_type` (`operativo` o `seguridad`) permiten enrutar y clasificar incidentes; Grafana aporta `alertname` y Prometheus aporta `service`. Las anotaciones `summary`, `description`, `valor` (consulta A con dos decimales) y `umbral` dan contexto sin cambiar la identidad de la alerta. Las reglas enlazan al dashboard `fintech-red`, panel **5** para Operaciones y panel **4** para Seguridad.
+
+`NoData` (sin resultados) y `Error` (fallo de evaluación) son estados distintos de los incidentes HTTP; Grafana puede generar `DatasourceNoData` o `DatasourceError` con sus propias etiquetas. Las reglas no rellenan con cero. Si desaparece solo una serie mientras las demás siguen presentes, Grafana puede cerrar esa instancia con motivo `MissingSeries`; ese cierre no confirma una caída real del valor.
+
+### Aplicar el provisioning y comprobar las reglas
+
+El archivo `grafana/provisioning/alerting/rules.yml` versionado en GitHub es la fuente de las dos reglas. Grafana lo carga al iniciar desde un montaje de solo lectura. Desde la raíz del repositorio:
+
+```powershell
+docker compose config --quiet
+docker compose up -d --no-deps --force-recreate grafana
+```
+
+El comando conserva `grafana_data` y no recrea los demás contenedores. En [Grafana](http://127.0.0.1:3000), abre **Alerting → Alert rules → Fintech → fintech-incidentes** y comprueba que haya dos reglas sin pausar, con evaluaciones correctas. Para comprobar la conexión con la fuente de datos, ejecuta las consultas en **Explore → Prometheus** y verifica las etiquetas `service` devueltas.
+
+### Configurar Telegram manualmente
+
+1. En Telegram, abre el contacto oficial **@BotFather**, ejecuta `/newbot` y elige un nombre y un usuario terminado en `bot`. Guarda el token de forma privada.
+2. Crea o abre un **grupo privado** de pruebas y añade el bot con permiso para enviar mensajes. Abre el grupo en [Telegram Web A](https://web.telegram.org/a/) y copia el identificador numérico que aparece después de `#` en la URL, incluido su signo negativo y todo el prefijo si empieza con `-100`. Ese es el **Chat ID** del grupo.
+3. En Grafana, abre **Alerting → Notification configuration → Contact points** y crea **Telegram - Fintech** con la integración **Telegram**. Introduce el **Bot API Token** y el **Chat ID** solo en el formulario. Deja desactivada la opción **Disable resolved message** para permitir recuperaciones. Usa **Test** para verificar que el grupo recibe una notificación de prueba y guarda el contacto.
+
+Para personalizar el mensaje, abre **Notification templates**, crea un grupo de plantillas y pega este contenido:
+
+```gotemplate
+{{ define "fintech.telegram.message" -}}
+{{ range .Alerts -}}
+{{ if eq .Status "firing" }}FIRING{{ else }}RESOLVED{{ end }} | {{ index .Labels "alertname" }}
+Severidad: {{ or (index .Labels "severity") "N/D" }}
+Servicio: {{ or (index .Labels "service") "N/D" }}
+Descripción: {{ or (index .Annotations "description") "N/D" }}
+Valor: {{ or (index .Annotations "valor") "N/D" }}
+Umbral: {{ or (index .Annotations "umbral") "N/D" }}
+
+{{ end -}}
+{{ end }}
+```
+
+Guarda el grupo. En el contacto **Telegram - Fintech**, abre **Optional settings**, selecciona **Parse Mode: None** y escribe `{{ template "fintech.telegram.message" . }}` en **Message**. Guarda y vuelve a probar; la notificación de prueba puede mostrar `N/D` en campos que solo existen para las alertas del proyecto.
+
+En **Notification policies**, añade una política hija de la raíz con los dos matchers `severity = critical` y `project = fintech`, y selecciona **Telegram - Fintech** como Contact Point. Activa **Override grouping** y **Override general timings**:
+
+| Campo | Valor |
+| --- | --- |
+| Group by | `alertname`, `service` |
+| Group wait | `5s` |
+| Group interval | `30s` |
+| Repeat interval | `5m` |
+
+Guarda la política y confirma que una política hermana anterior no capture los incidentes antes de llegar a ella. El grupo de reglas usa esta política; no se asigna un contacto directamente a ninguna regla.
+
+**Credenciales:** no pongas el token, el Chat ID, contraseñas ni JWT en Git, capturas, comandos compartidos o exportaciones. En una nueva instancia de Grafana en AWS, las reglas se cargarán desde los archivos de GitHub; configura allí manualmente el Contact Point, la plantilla y la Notification Policy.
+
+### Pruebas manuales controladas en localhost
+
+Con las reglas evaluándose y Prometheus recolectando normalmente, ejecuta las pruebas por separado. Primero, genera **15 respuestas `401`** del Servicio de Identidad por falta de JWT:
+
+```powershell
+1..15 | ForEach-Object {
+    curl.exe -sS -o NUL -w "%{http_code}\n" http://127.0.0.1:5000/auth/verify
+}
+```
+
+Después de observar la recuperación, autentícate con una cuenta de prueba con rol **admin** y genera **8 respuestas `500`** en el endpoint de simulación. El JWT queda en memoria de PowerShell:
+
+```powershell
+$cuentaAdmin = Get-Credential -Message 'Ingresa la cuenta admin de prueba'
+$sesionAdmin = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:5000/auth/login' `
+    -ContentType 'application/json' -Body (@{
+        username = $cuentaAdmin.UserName
+        password = $cuentaAdmin.GetNetworkCredential().Password
+    } | ConvertTo-Json)
+$cabecerasAdmin = @{ Authorization = "Bearer $($sesionAdmin.access_token)" }
+
+try {
+    1..8 | ForEach-Object {
+        try {
+            $respuesta = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5001/api/error' `
+                -Headers $cabecerasAdmin -ErrorAction Stop
+            $codigo = [int]$respuesta.StatusCode
+        } catch {
+            if ($null -eq $_.Exception.Response) { throw 'No se recibió una respuesta HTTP.' }
+            $codigo = [int]$_.Exception.Response.StatusCode
+        }
+        if ($codigo -ne 500) { throw "Se esperaba HTTP 500; se recibió $codigo." }
+        $codigo
+    }
+} finally {
+    Remove-Variable cuentaAdmin, sesionAdmin, cabecerasAdmin
+}
+```
+
+Tras cada ráfaga, comprueba **Firing** en Grafana después de la siguiente recolección y evaluación. Deja de enviar peticiones y espera a que los errores salgan de la ventana de un minuto. La instancia debe volver a **Normal**; si Telegram está configurado, verifica **FIRING** y después **RESOLVED**, teniendo en cuenta los tiempos de agrupación. La prueba de un Contact Point por sí sola no comprueba el enrutamiento de una alerta real.
 
 ## Variables de entorno y Docker Compose
 
@@ -234,7 +346,7 @@ Compose espera el healthcheck de PostgreSQL antes de arrancar los microservicios
 | --- | --- |
 | `postgres_data` | Bases, roles y tablas de Identidad y Transacciones. |
 | `prometheus_data` | Series temporales almacenadas en `/prometheus`, con una retención de 7 días. |
-| `grafana_data` | Usuarios y configuración en `/var/lib/grafana`, incluidos el dashboard aprovisionado y las futuras alertas. El JSON versionado es la fuente del dashboard. |
+| `grafana_data` | Usuarios, dashboard, reglas y configuración de notificaciones en `/var/lib/grafana`. El dashboard y las reglas se aprovisionan desde los archivos versionados. |
 
 La imagen oficial de PostgreSQL ejecuta `postgres/init.sql` **solo al inicializar un volumen vacío**. Editar SQL o las contraseñas de PostgreSQL en `.env` no actualiza un volumen inicializado. Si la primera inicialización falla y el volumen queda incompleto, inspecciona el volumen antes de volver a iniciar. Conserva el nombre del proyecto de Compose para seguir usando sus volúmenes. **`docker compose down -v` elimina los volúmenes y sus datos.**
 
