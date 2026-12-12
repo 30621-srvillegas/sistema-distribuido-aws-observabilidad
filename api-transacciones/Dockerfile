@@ -10,9 +10,9 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && groupadd --system transacciones \
     && useradd --system --gid transacciones transacciones
 
-COPY app.py auth.py ./
+COPY app.py auth.py database.py ./
 
 USER transacciones
 EXPOSE 5001
 
-CMD ["gunicorn", "--bind", "0.0.0.0:5001", "--workers", "1", "app:create_app()"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5001", "--workers", "1", "--no-control-socket", "app:create_app()"]

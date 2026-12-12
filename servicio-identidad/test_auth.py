@@ -1,9 +1,11 @@
 import os
 import unittest
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import jwt
+import psycopg
+from werkzeug.security import generate_password_hash
 
 from app import create_app
 
@@ -15,6 +17,11 @@ TEST_ENV = {
     "TEST_ADMIN_PASSWORD": "fixture-admin-unitaria",
     "TEST_CLIENTE_USERNAME": "cliente_test",
     "TEST_CLIENTE_PASSWORD": "fixture-cliente-unitaria",
+    "DB_HOST": "postgres_test",
+    "DB_PORT": "5432",
+    "DB_NAME": "identidad_test",
+    "DB_USER": "identidad_test",
+    "DB_PASSWORD": "fixture-identidad-db",
 }
 TEST_SECRET = TEST_ENV["JWT_SECRET"]
 
@@ -22,10 +29,27 @@ TEST_SECRET = TEST_ENV["JWT_SECRET"]
 class IdentityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with patch.dict(os.environ, TEST_ENV, clear=True):
+        cls.users = {
+            TEST_ENV[f"TEST_{role.upper()}_USERNAME"]: {
+                "role": role,
+                "password_hash": generate_password_hash(TEST_ENV[f"TEST_{role.upper()}_PASSWORD"]),
+            }
+            for role in ("admin", "cliente")
+        }
+        with (
+            patch.dict(os.environ, TEST_ENV, clear=True),
+            patch("app.database.initialize_users") as initialize_users,
+        ):
             app = create_app()
+        initialize_users.assert_called_once()
         app.testing = True
         cls.client = app.test_client()
+
+    def setUp(self):
+        self.find_user = self.enterContext(patch(
+            "auth.find_user", side_effect=lambda _settings, username: self.users.get(username)
+        ))
+        self.is_available = self.enterContext(patch("app.database.is_available", return_value=True))
 
     def login_as(self, account_role, **extra):
         prefix = f"TEST_{account_role.upper()}"
@@ -78,6 +102,7 @@ class IdentityTests(unittest.TestCase):
 
     def test_admin_login(self):
         self.assert_login(self.login_as("admin"), "admin")
+        self.find_user.assert_called_once_with(ANY, TEST_ENV["TEST_ADMIN_USERNAME"])
 
     def test_cliente_login(self):
         self.assert_login(self.login_as("cliente"), "cliente")
@@ -88,7 +113,9 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(response.get_json(), {"error": "Credenciales inválidas."})
 
     def test_unknown_username(self):
-        response = self.login_as("cliente", username="usuario_inexistente")
+        with patch("auth.check_password_hash", return_value=False) as check_hash:
+            response = self.login_as("cliente", username="usuario_inexistente")
+        check_hash.assert_called_once_with(ANY, TEST_ENV["TEST_CLIENTE_PASSWORD"])
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.get_json(), {"error": "Credenciales inválidas."})
 
@@ -99,6 +126,7 @@ class IdentityTests(unittest.TestCase):
             {"password": "campo-de-prueba"},
             {"username": "", "password": "campo-de-prueba"},
             {"username": "   ", "password": "campo-de-prueba"},
+            {"username": "a" * 101, "password": "campo-de-prueba"},
             {"username": 4, "password": "campo-de-prueba"},
             {"username": "cliente_test", "password": []},
             {"username": "cliente_test", "password": "   "},
@@ -113,6 +141,7 @@ class IdentityTests(unittest.TestCase):
 
         response = self.client.post("/auth/login", data="{", content_type="application/json")
         self.assertEqual(response.status_code, 400)
+        self.find_user.assert_not_called()
 
     def test_verify_issued_token(self):
         login = self.login_as("cliente")
@@ -129,6 +158,24 @@ class IdentityTests(unittest.TestCase):
             "role": "cliente",
             "exp": claims["exp"],
         })
+        self.assertEqual(self.find_user.call_count, 2)
+
+    def test_verify_rechecks_persisted_account_and_role(self):
+        token = self.signed_token()
+        for user in (None, {"role": "admin"}):
+            with self.subTest(account_exists=user is not None):
+                self.find_user.side_effect = None
+                self.find_user.return_value = user
+                self.assert_token_rejected(self.verify(token))
+
+    def test_database_query_failures_are_generic(self):
+        self.find_user.side_effect = psycopg.OperationalError("detalle interno ficticio")
+        for response in (self.login_as("cliente"), self.verify(self.signed_token())):
+            self.assertEqual(response.status_code, 500)
+            self.assertEqual(response.get_json(), {
+                "error": "No se pudo acceder a los datos de identidad.",
+            })
+            self.assertNotIn("WWW-Authenticate", response.headers)
 
     def test_missing_token(self):
         self.assert_token_rejected(self.client.get("/auth/verify"))
@@ -201,6 +248,13 @@ class IdentityTests(unittest.TestCase):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json(), {"status": "UP", "service": "servicio-identidad"})
+        self.is_available.assert_called_once()
+
+    def test_health_when_postgres_is_down(self):
+        self.is_available.return_value = False
+        response = self.client.get("/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json(), {"status": "DOWN", "service": "servicio-identidad"})
 
     def test_client_cannot_choose_admin_role(self):
         self.assert_login(self.login_as("cliente", role="admin"), "cliente")
@@ -229,6 +283,9 @@ class StartupTests(unittest.TestCase):
             ("TEST_ADMIN_USERNAME", TEST_ENV["TEST_CLIENTE_USERNAME"]),
             ("TEST_ADMIN_PASSWORD", "clave-admin-de-ejemplo"),
             ("TEST_CLIENTE_PASSWORD", "clave-cliente-de-ejemplo"),
+            ("DB_PORT", "0"),
+            ("DB_PORT", "65536"),
+            ("DB_PORT", "texto"),
         ):
             with (
                 self.subTest(setting=setting),
@@ -236,6 +293,16 @@ class StartupTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, setting),
             ):
                 create_app()
+
+    def test_initialization_failure_does_not_expose_database_details(self):
+        with (
+            patch.dict(os.environ, TEST_ENV, clear=True),
+            patch("app.database.initialize_users", side_effect=psycopg.Error("detalle ficticio")),
+            self.assertRaisesRegex(
+                RuntimeError, r"^No se pudieron inicializar los usuarios en PostgreSQL\.$"
+            ),
+        ):
+            create_app()
 
 
 if __name__ == "__main__":

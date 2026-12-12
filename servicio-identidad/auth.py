@@ -3,7 +3,9 @@ from base64 import urlsafe_b64decode, urlsafe_b64encode
 from datetime import datetime, timezone
 
 import jwt
-from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.security import check_password_hash
+
+from database import find_user
 
 ALGORITHM = "HS256"
 ISSUER = "servicio-identidad"
@@ -29,7 +31,10 @@ EXAMPLE_SECRETS = {
 
 def valid_username(value):
     return (
-        isinstance(value, str) and bool(value) and value.isprintable() and value == value.strip()
+        isinstance(value, str)
+        and 1 <= len(value) <= 100
+        and value.isprintable()
+        and value == value.strip()
     )
 
 
@@ -63,24 +68,18 @@ def load_settings():
             "TEST_ADMIN_USERNAME y TEST_CLIENTE_USERNAME deben ser válidos y distintos."
         )
 
-    users = {
-        admin: {
-            "role": "admin",
-            "password_hash": generate_password_hash(settings["TEST_ADMIN_PASSWORD"]),
-        },
-        cliente: {
-            "role": "cliente",
-            "password_hash": generate_password_hash(settings["TEST_CLIENTE_PASSWORD"]),
-        },
-    }
-    return secret, minutes * 60, users
+    accounts = (
+        (admin, settings["TEST_ADMIN_PASSWORD"], "admin"),
+        (cliente, settings["TEST_CLIENTE_PASSWORD"], "cliente"),
+    )
+    return secret, minutes * 60, accounts
 
 
-def authenticate(users, username, password):
-    user = users.get(username)
+def authenticate(db_settings, dummy_hash, username, password):
+    user = find_user(db_settings, username)
     # Verificar un hash incluso si el usuario no existe evita una respuesta inmediata.
-    account = user or next(iter(users.values()))
-    if check_password_hash(account["password_hash"], password) and user is not None:
+    password_hash = user["password_hash"] if user is not None else dummy_hash
+    if check_password_hash(password_hash, password) and user is not None:
         return user["role"]
     return None
 
@@ -98,7 +97,7 @@ def issue_token(secret, expires_in, username, role):
     return jwt.encode(claims, secret, algorithm=ALGORITHM)
 
 
-def verify_token(secret, users, token):
+def verify_token(secret, db_settings, token):
     try:
         signature = token.rsplit(".", 1)[-1]
         decoded_signature = urlsafe_b64decode(signature + "=")
@@ -118,12 +117,14 @@ def verify_token(secret, users, token):
         return None
 
     username = claims["sub"]
-    if not valid_username(username) or username not in users:
-        return None
-    if claims["role"] != users[username]["role"]:
+    if not valid_username(username) or claims["role"] not in ("admin", "cliente"):
         return None
     if type(claims["iat"]) is not int or type(claims["exp"]) is not int:
         return None
     if claims["exp"] <= claims["iat"]:
+        return None
+
+    user = find_user(db_settings, username)
+    if user is None or user["role"] != claims["role"]:
         return None
     return claims

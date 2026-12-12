@@ -30,7 +30,10 @@ BEARER_HEADER = re.compile(
 
 def valid_username(value):
     return (
-        isinstance(value, str) and bool(value) and value.isprintable() and value == value.strip()
+        isinstance(value, str)
+        and 1 <= len(value) <= 100
+        and value.isprintable()
+        and value == value.strip()
     )
 
 

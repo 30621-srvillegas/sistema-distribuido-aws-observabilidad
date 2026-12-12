@@ -1,7 +1,11 @@
 import re
+from secrets import token_hex
 
+import psycopg
 from flask import Flask, jsonify, request
+from werkzeug.security import generate_password_hash
 
+import database
 from auth import ISSUER, authenticate, issue_token, load_settings, valid_username, verify_token
 
 BEARER_HEADER = re.compile(
@@ -12,7 +16,17 @@ BEARER_HEADER = re.compile(
 
 def create_app():
     app = Flask(__name__)
-    secret, expires_in, users = load_settings()
+    secret, expires_in, accounts = load_settings()
+    db_settings = database.load_settings()
+    try:
+        database.initialize_users(db_settings, accounts)
+    except psycopg.Error:
+        raise RuntimeError("No se pudieron inicializar los usuarios en PostgreSQL.") from None
+    dummy_hash = generate_password_hash(token_hex(32))
+
+    @app.errorhandler(psycopg.Error)
+    def database_error(_error):
+        return jsonify(error="No se pudo acceder a los datos de identidad."), 500
 
     @app.post("/auth/login")
     def login():
@@ -29,7 +43,7 @@ def create_app():
         except UnicodeEncodeError:
             return jsonify(error="Los campos username y password deben ser cadenas válidas."), 400
 
-        role = authenticate(users, username, password)
+        role = authenticate(db_settings, dummy_hash, username, password)
         if role is None:
             return jsonify(error="Credenciales inválidas."), 401
 
@@ -43,7 +57,7 @@ def create_app():
     def verify():
         authorization = request.headers.get("Authorization", "")
         match = BEARER_HEADER.fullmatch(authorization)
-        claims = verify_token(secret, users, match[1]) if match else None
+        claims = verify_token(secret, db_settings, match[1]) if match else None
         if claims is None:
             return jsonify(valid=False, error="Token inválido o ausente."), 401, {
                 "WWW-Authenticate": "Bearer",
@@ -53,6 +67,8 @@ def create_app():
 
     @app.get("/health")
     def health():
+        if not database.is_available(db_settings):
+            return jsonify(status="DOWN", service=ISSUER), 503
         return jsonify(status="UP", service=ISSUER)
 
     return app

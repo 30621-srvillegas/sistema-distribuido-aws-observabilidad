@@ -10,9 +10,9 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && groupadd --system identidad \
     && useradd --system --gid identidad identidad
 
-COPY app.py auth.py ./
+COPY app.py auth.py database.py ./
 
 USER identidad
 EXPOSE 5000
 
-CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "app:create_app()"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "--no-control-socket", "app:create_app()"]

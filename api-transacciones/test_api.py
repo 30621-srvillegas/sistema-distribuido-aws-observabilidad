@@ -1,10 +1,12 @@
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from decimal import Decimal
+from unittest.mock import ANY, patch
 from uuid import UUID
 
 import jwt
+import psycopg
 
 from app import create_app
 
@@ -13,6 +15,11 @@ TEST_ENV = {
     "JWT_ALGORITHM": "HS256",
     "TEST_ADMIN_USERNAME": "admin_transacciones_test",
     "TEST_CLIENTE_USERNAME": "cliente_transacciones_test",
+    "DB_HOST": "postgres_test",
+    "DB_PORT": "5432",
+    "DB_NAME": "transacciones_test",
+    "DB_USER": "transacciones_test",
+    "DB_PASSWORD": "fixture-transacciones-db",
 }
 TEST_SECRET = TEST_ENV["JWT_SECRET"]
 PAGO = {"monto": 50.25, "moneda": "USD"}
@@ -25,6 +32,10 @@ class TransactionTests(unittest.TestCase):
             app = create_app()
         app.testing = True
         cls.client = app.test_client()
+
+    def setUp(self):
+        self.insert_transaction = self.enterContext(patch("app.database.insert_transaction"))
+        self.is_available = self.enterContext(patch("app.database.is_available", return_value=True))
 
     def signed_token(
         self, role="cliente", *, overrides=None, remove=(), secret=TEST_SECRET, algorithm="HS256"
@@ -50,6 +61,7 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.get_json(), {"error": "Token inválido o ausente."})
         self.assertEqual(response.headers.get("WWW-Authenticate"), "Bearer")
+        self.insert_transaction.assert_not_called()
 
     def assert_rejected_token(self, token):
         response = self.client.post("/api/pagos", json=PAGO, headers=self.bearer(token))
@@ -65,9 +77,15 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(data["mensaje"], "Pago simulado exitoso.")
         self.assertEqual(data["usuario"], TEST_ENV[f"TEST_{role.upper()}_USERNAME"])
         self.assertEqual(data["monto"], PAGO["monto"])
+        self.assertIsInstance(data["monto"], (int, float))
         self.assertEqual(data["moneda"], PAGO["moneda"])
-        self.assertEqual(UUID(data["id_transaccion"]).version, 4)
-        self.assertEqual(datetime.fromisoformat(data["fecha"]).utcoffset(), timedelta(0))
+        transaction_id = UUID(data["id_transaccion"])
+        date = datetime.fromisoformat(data["fecha"])
+        self.assertEqual(transaction_id.version, 4)
+        self.assertEqual(date.utcoffset(), timedelta(0))
+        self.insert_transaction.assert_called_once_with(
+            ANY, transaction_id, data["usuario"], Decimal("50.25"), "USD", date
+        )
 
     def test_admin_payment(self):
         self.assert_successful_payment("admin")
@@ -151,6 +169,7 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.get_json(), {"error": "Permisos insuficientes."})
         self.assertNotIn("WWW-Authenticate", response.headers)
+        self.insert_transaction.assert_not_called()
 
     def test_admin_triggers_simulated_error(self):
         response = self.client.get("/api/error", headers=self.bearer(self.signed_token("admin")))
@@ -158,6 +177,7 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(response.get_json(), {
             "error": "Fallo simulado de conexión con la pasarela de pagos.",
         })
+        self.insert_transaction.assert_not_called()
 
     def test_simulated_error_without_token(self):
         self.assert_unauthorized(self.client.get("/api/error"))
@@ -172,6 +192,40 @@ class TransactionTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 400)
                 self.assertIn("error", response.get_json())
+        self.insert_transaction.assert_not_called()
+
+    def test_payment_rejects_amounts_outside_numeric_precision(self):
+        headers = self.bearer(self.signed_token())
+        for amount in ("10000000000", "9999999999.991", "1.001", "50.2500000000000000001", "1e-400"):
+            with self.subTest(amount=amount):
+                response = self.client.post(
+                    "/api/pagos",
+                    data=f'{{"monto":{amount},"moneda":"USD"}}',
+                    content_type="application/json",
+                    headers=headers,
+                )
+                self.assertEqual(response.status_code, 400)
+        self.insert_transaction.assert_not_called()
+
+    def test_payment_accepts_maximum_with_trailing_zeroes(self):
+        response = self.client.post(
+            "/api/pagos",
+            data='{"monto":9999999999.99000,"moneda":"USD"}',
+            content_type="application/json",
+            headers=self.bearer(self.signed_token()),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["monto"], 9999999999.99)
+        stored = self.insert_transaction.call_args.args[3]
+        self.assertEqual(str(stored), "9999999999.99")
+
+    def test_payment_persistence_failure_is_generic(self):
+        self.insert_transaction.side_effect = psycopg.OperationalError("detalle interno ficticio")
+        response = self.client.post(
+            "/api/pagos", json=PAGO, headers=self.bearer(self.signed_token())
+        )
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.get_json(), {"error": "No se pudo registrar la transacción."})
 
     def test_payment_rejects_invalid_json(self):
         headers = self.bearer(self.signed_token())
@@ -182,6 +236,7 @@ class TransactionTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 400)
                 self.assertIn("error", response.get_json())
+        self.insert_transaction.assert_not_called()
 
     def test_payment_rejects_unsupported_currency(self):
         headers = self.bearer(self.signed_token())
@@ -192,6 +247,7 @@ class TransactionTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 400)
                 self.assertIn("error", response.get_json())
+        self.insert_transaction.assert_not_called()
 
     def test_both_roles_can_request_slow_response(self):
         for role in ("admin", "cliente"):
@@ -200,6 +256,7 @@ class TransactionTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.get_json(), {"mensaje": "Respuesta lenta simulada."})
                 sleep.assert_called_once_with(3)
+        self.insert_transaction.assert_not_called()
 
     def test_slow_response_without_token_does_not_wait(self):
         with patch("app.time.sleep") as sleep:
@@ -210,6 +267,13 @@ class TransactionTests(unittest.TestCase):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json(), {"status": "UP", "service": "api-transacciones"})
+        self.is_available.assert_called_once()
+
+    def test_health_when_postgres_is_down(self):
+        self.is_available.return_value = False
+        response = self.client.get("/health")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json(), {"status": "DOWN", "service": "api-transacciones"})
 
 
 class StartupTests(unittest.TestCase):
@@ -232,6 +296,10 @@ class StartupTests(unittest.TestCase):
             ("JWT_ALGORITHM", "HS384"),
             ("TEST_ADMIN_USERNAME", TEST_ENV["TEST_CLIENTE_USERNAME"]),
             ("TEST_CLIENTE_USERNAME", " nombre "),
+            ("TEST_CLIENTE_USERNAME", "a" * 101),
+            ("DB_PORT", "0"),
+            ("DB_PORT", "65536"),
+            ("DB_PORT", "texto"),
         ):
             with (
                 self.subTest(setting=setting),
