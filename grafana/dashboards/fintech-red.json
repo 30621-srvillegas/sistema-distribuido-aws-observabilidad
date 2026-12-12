@@ -1,0 +1,323 @@
+{
+  "uid": "fintech-red",
+  "title": "Fintech - Observabilidad RED",
+  "description": "Disponibilidad de la recolección, tasa de peticiones, errores y latencia de los microservicios fintech.",
+  "tags": ["fintech", "red", "observabilidad", "prometheus"],
+  "schemaVersion": 42,
+  "editable": false,
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Disponibilidad de Identidad",
+      "description": "La métrica up indica si Prometheus pudo recolectar /metrics del Servicio de Identidad. Un estado UP no garantiza que PostgreSQL esté disponible.",
+      "gridPos": { "h": 4, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "up{job=\"servicio-identidad\"}",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "SIN DATOS",
+          "color": { "mode": "fixed", "fixedColor": "#8E8E8E" },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "DOWN", "color": "red" },
+                "1": { "text": "UP", "color": "green" }
+              }
+            },
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": { "text": "SIN DATOS", "color": "#8E8E8E" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "values": false, "calcs": ["last"], "fields": "" }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Disponibilidad de Transacciones",
+      "description": "La métrica up indica si Prometheus pudo recolectar /metrics de la API de Transacciones. Un estado UP no garantiza que PostgreSQL esté disponible.",
+      "gridPos": { "h": 4, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "up{job=\"api-transacciones\"}",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "SIN DATOS",
+          "color": { "mode": "fixed", "fixedColor": "#8E8E8E" },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "DOWN", "color": "red" },
+                "1": { "text": "UP", "color": "green" }
+              }
+            },
+            {
+              "type": "special",
+              "options": {
+                "match": "null+nan",
+                "result": { "text": "SIN DATOS", "color": "#8E8E8E" }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center",
+        "reduceOptions": { "values": false, "calcs": ["last"], "fields": "" }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Peticiones por minuto",
+      "description": "Tasa estimada de peticiones HTTP por minuto para cada microservicio.",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum by (service) (rate(http_requests_total[1m])) * 60",
+          "editorMode": "code",
+          "legendFormat": "{{service}}",
+          "interval": "5s",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqpm",
+          "min": 0,
+          "custom": { "lineWidth": 2, "spanNulls": false, "insertNulls": true }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "servicio-identidad" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "api-transacciones" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } },
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [8, 4] } }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Errores de seguridad (401/403)",
+      "description": "Incremento estimado de respuestas HTTP 401 y 403 durante el último minuto, agrupadas por microservicio. La futura alerta se activará con un valor estrictamente mayor que 10.",
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum by (service) (increase(http_requests_total{status=~\"401|403\"}[1m]))",
+          "editorMode": "code",
+          "legendFormat": "{{service}}",
+          "interval": "5s",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: errores / 1 min",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": false,
+            "insertNulls": true,
+            "axisSoftMax": 12,
+            "thresholdsStyle": { "mode": "dashed" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "value": null, "color": "green" }, { "value": 10, "color": "orange" }]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "servicio-identidad" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "api-transacciones" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } },
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [8, 4] } }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Errores operativos (HTTP 500)",
+      "description": "Incremento estimado de respuestas HTTP 500 en el último minuto, incluidos fallos simulados, errores inesperados y fallos reales de PostgreSQL. La futura alerta se activará con más de 5 en un minuto.",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "sum by (service) (increase(http_requests_total{status=\"500\"}[1m]))",
+          "editorMode": "code",
+          "legendFormat": "{{service}}",
+          "interval": "5s",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: errores / 1 min",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": false,
+            "insertNulls": true,
+            "axisSoftMax": 6,
+            "thresholdsStyle": { "mode": "dashed" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "value": null, "color": "green" }, { "value": 5, "color": "red" }]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "servicio-identidad" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "api-transacciones" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } },
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [8, 4] } }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Latencia p95",
+      "description": "Estimación del percentil 95 de la duración de las peticiones HTTP observadas durante los últimos cinco minutos. La línea de referencia marca 2 segundos.",
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "expr": "histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket[5m])))",
+          "editorMode": "code",
+          "legendFormat": "{{service}}",
+          "interval": "5s",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "spanNulls": false,
+            "insertNulls": true,
+            "axisSoftMax": 2.5,
+            "thresholdsStyle": { "mode": "dashed" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "value": null, "color": "green" }, { "value": 2, "color": "orange" }]
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "servicio-identidad" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "api-transacciones" },
+            "properties": [
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } },
+              { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [8, 4] } }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "showLegend": true, "displayMode": "list", "placement": "bottom", "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    }
+  ]
+}

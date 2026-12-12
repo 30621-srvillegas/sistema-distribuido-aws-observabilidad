@@ -1,6 +1,6 @@
 # Sistema Distribuido con Identidad JWT y Alertas Automáticas de Incidentes en AWS
 
-Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 5**, Docker Compose incorpora Prometheus para recolectar las métricas HTTP y Grafana OSS para consultarlas mediante una fuente de datos aprovisionada. PostgreSQL conserva los usuarios y pagos simulados. El dashboard RED definitivo, las alertas, Telegram, los scripts de simulación y el despliegue en AWS siguen pendientes.
+Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 6**, Grafana OSS aprovisiona el dashboard **Fintech - Observabilidad RED** a partir de archivos versionados. Prometheus recolecta las métricas HTTP y PostgreSQL conserva los usuarios y pagos simulados. Las alertas automáticas, Telegram, los scripts de simulación y el despliegue en AWS siguen pendientes.
 
 ## Tecnologías seleccionadas
 
@@ -12,7 +12,7 @@ Proyecto académico que simula una fintech con dos microservicios independientes
 - **Docker y Docker Compose** para ejecutar el sistema. El destino final será **Amazon EC2 con Ubuntu Server**.
 - **Git y GitHub** para el control de versiones.
 
-## Arquitectura de la etapa 5
+## Arquitectura de la etapa 6
 
 Los cinco contenedores se comunican por la red de Compose. Los puertos publicados solo son accesibles desde el host local.
 
@@ -22,7 +22,7 @@ Los cinco contenedores se comunican por la red de Compose. Los puertos publicado
 | `servicio-identidad` | `5000` | `127.0.0.1:5000` | Autentica y verifica JWT consultando `identidad_db`. |
 | `api-transacciones` | `5001` | `127.0.0.1:5001` | Valida JWT localmente y registra los pagos simulados en `transacciones_db`. |
 | `prometheus` | `9090` | `127.0.0.1:9090` | Recolecta `/metrics` y conserva el historial de series temporales. |
-| `grafana` | `3000` | `127.0.0.1:3000` | Consulta Prometheus desde Explore mediante la fuente aprovisionada. |
+| `grafana` | `3000` | `127.0.0.1:3000` | Visualiza las métricas en el dashboard RED y permite consultarlas desde Explore. |
 
 | Base y tabla | Esquema | Permisos de aplicación |
 | --- | --- | --- |
@@ -46,7 +46,8 @@ Las columnas son obligatorias. Cada rol de aplicación solo puede conectarse a s
 │   └── prometheus.yml     # Trabajos de recolección y retención de métricas
 ├── grafana/
 │   ├── provisioning/datasources/prometheus.yml
-│   └── dashboards/        # Reservado para el dashboard RED
+│   ├── provisioning/dashboards/dashboards.yml
+│   └── dashboards/fintech-red.json
 └── scripts/               # Scripts de simulación de incidentes
 ```
 
@@ -88,7 +89,7 @@ El modelo **RED** observa la **tasa de peticiones** (Rate), los **errores** (Err
 | Métrica | Tipo | Uso |
 | --- | --- | --- |
 | `http_requests_total` | Counter | Cuenta cada petición instrumentada una vez. Permite calcular la tasa y filtrar errores por código HTTP. |
-| `http_request_duration_seconds` | Histogram | Mide la latencia en segundos. Sus buckets permitirán calcular el percentil 95 con `histogram_quantile()`. |
+| `http_request_duration_seconds` | Histogram | Mide la latencia en segundos. El dashboard usa sus buckets para estimar el percentil 95 con `histogram_quantile()`. |
 
 Ambas métricas usan `service` (`servicio-identidad` o `api-transacciones`), `method`, `endpoint` (ruta normalizada de Flask) y `status` (código HTTP como texto). Las muestras `_bucket` incluyen además `le`, el límite superior acumulado del bucket.
 
@@ -160,6 +161,49 @@ histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_second
 
 Las dos consultas sobre `http_requests_total` sin `increase()` muestran contadores acumulados. `increase()` estima el incremento dentro de la ventana temporal y puede devolver valores decimales. El p95 necesita peticiones que generen observaciones del histograma y suficientes muestras recolectadas en la ventana de cinco minutos; al inicio puede no haber un resultado útil.
 
+## Dashboard Fintech - Observabilidad RED
+
+El dashboard usa el UID `fintech-red` y la fuente `prometheus`. Abre por defecto los últimos **15 minutos**, se actualiza cada **10 segundos** y usa la zona horaria del navegador. Las gráficas distinguen los servicios tanto por su nombre en la leyenda como por el trazo: continuo para Identidad y discontinuo para Transacciones.
+
+| Panel | Qué muestra |
+| --- | --- |
+| Disponibilidad de Identidad y de Transacciones | Dos indicadores instantáneos: `UP` si Prometheus pudo recolectar `/metrics`, `DOWN` si el último intento falló y `SIN DATOS` si falta la serie. `UP` no confirma la disponibilidad de PostgreSQL. |
+| Peticiones por minuto | Tasa estimada de peticiones HTTP de cada servicio. |
+| Errores de seguridad (401/403) | Incremento estimado durante el último minuto. La referencia visual está en **10**; la futura alerta usará un valor estrictamente mayor que 10. |
+| Errores operativos (HTTP 500) | Incremento estimado durante el último minuto, incluidos los fallos simulados, inesperados y de PostgreSQL. La referencia visual está en **5**; la futura alerta usará un valor estrictamente mayor que 5. |
+| Latencia p95 | Estimación del percentil 95 de la duración en los últimos cinco minutos, expresada en segundos. La referencia visual está en **2 s**. |
+
+Las líneas de referencia son guías del dashboard. En esta etapa todavía no se evalúan reglas de alerta.
+
+### Consultas del dashboard
+
+```promql
+up{job="servicio-identidad"}
+up{job="api-transacciones"}
+sum by (service) (rate(http_requests_total[1m])) * 60
+sum by (service) (increase(http_requests_total{status=~"401|403"}[1m]))
+sum by (service) (increase(http_requests_total{status="500"}[1m]))
+histogram_quantile(0.95, sum by (service, le) (rate(http_request_duration_seconds_bucket[5m])))
+```
+
+`rate()` estima el crecimiento del contador por segundo; multiplicar por 60 lo expresa en peticiones por minuto. `increase()` estima cuántas respuestas se sumaron en la ventana y puede devolver decimales. `histogram_quantile()` estima el punto por debajo del cual se encuentra aproximadamente el 95 % de las duraciones observadas a partir de los buckets acumulados; no es un promedio ni un máximo.
+
+Si no hay tráfico en las rutas instrumentadas o faltan muestras del histograma, el p95 se queda sin dato. Las gráficas dejan esos huecos visibles en lugar de rellenarlos con cero.
+
+### Validar y cargar el dashboard
+
+El proveedor `fintech-dashboards`, definido en `grafana/provisioning/dashboards/dashboards.yml`, carga `grafana/dashboards/fintech-red.json` automáticamente en la carpeta **Fintech**. Compose monta ambos directorios en modo de solo lectura. El proveedor vuelve a revisar el directorio cada 30 segundos. Edita el JSON versionado para cambiar el dashboard; no se requiere importarlo ni editarlo desde la interfaz.
+
+Desde la raíz, valida la configuración y recrea solo Grafana para aplicar los montajes:
+
+```powershell
+docker compose config --quiet
+Get-Content ./grafana/dashboards/fintech-red.json -Raw -Encoding UTF8 | ConvertFrom-Json | Out-Null
+docker compose up -d --no-deps --force-recreate grafana
+```
+
+El comando conserva `grafana_data` y deja en ejecución los demás servicios. Inicia sesión en [Grafana](http://127.0.0.1:3000) y abre **Dashboards → Fintech → Fintech - Observabilidad RED**.
+
 ## Variables de entorno y Docker Compose
 
 Configura manualmente el `.env` local de la raíz con `.env.example` como referencia. Sustituye los secretos ficticios y usa tres contraseñas distintas para PostgreSQL. Compose pasa a cada contenedor únicamente las variables que necesita.
@@ -190,7 +234,7 @@ Compose espera el healthcheck de PostgreSQL antes de arrancar los microservicios
 | --- | --- |
 | `postgres_data` | Bases, roles y tablas de Identidad y Transacciones. |
 | `prometheus_data` | Series temporales almacenadas en `/prometheus`, con una retención de 7 días. |
-| `grafana_data` | Usuarios y configuración en `/var/lib/grafana`, incluidos futuros dashboards y alertas. |
+| `grafana_data` | Usuarios y configuración en `/var/lib/grafana`, incluidos el dashboard aprovisionado y las futuras alertas. El JSON versionado es la fuente del dashboard. |
 
 La imagen oficial de PostgreSQL ejecuta `postgres/init.sql` **solo al inicializar un volumen vacío**. Editar SQL o las contraseñas de PostgreSQL en `.env` no actualiza un volumen inicializado. Si la primera inicialización falla y el volumen queda incompleto, inspecciona el volumen antes de volver a iniciar. Conserva el nombre del proyecto de Compose para seguir usando sus volúmenes. **`docker compose down -v` elimina los volúmenes y sus datos.**
 
