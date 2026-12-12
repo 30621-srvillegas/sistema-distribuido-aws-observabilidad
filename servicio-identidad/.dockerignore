@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!.dockerignore
+!requirements.txt
+!app.py
+!auth.py
+!database.py
+!metricas.py

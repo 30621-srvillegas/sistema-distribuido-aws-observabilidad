@@ -1,0 +1,97 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: fintech-incidentes
+    folder: Fintech
+    interval: 10s
+    rules:
+      - uid: fintech-operativo
+        title: Incidente Operativo - HTTP 500
+        dashboardUid: fintech-red
+        panelId: 5
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: { from: 60, to: 0 }
+            model:
+              refId: A
+              datasource: { type: prometheus, uid: prometheus }
+              editorMode: code
+              expr: 'sum by (service) (increase(http_requests_total{service="api-transacciones",status="500"}[1m]))'
+              instant: true
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: { from: 0, to: 0 }
+            model:
+              refId: B
+              datasource: { type: __expr__, uid: __expr__ }
+              type: threshold
+              expression: A
+              conditions:
+                - type: query
+                  evaluator: { type: gt, params: [5] }
+                  operator: { type: and }
+                  query: { params: [] }
+                  reducer: { type: last, params: [] }
+        for: 0s
+        keepFiringFor: 0s
+        noDataState: NoData
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: critical
+          project: fintech
+          incident_type: operativo
+        annotations:
+          summary: Incidente operativo en la API de Transacciones.
+          description: Se detectó un incremento de errores HTTP 500 en la API de Transacciones durante la ventana del último minuto.
+          valor: '{{ with $values.A }}{{ printf "%.2f" .Value }}{{ else }}N/D{{ end }}'
+          umbral: Más de 5 respuestas HTTP 500 en 1 minuto.
+
+      - uid: fintech-seguridad
+        title: Incidente de Seguridad - HTTP 401/403
+        dashboardUid: fintech-red
+        panelId: 4
+        condition: B
+        data:
+          - refId: A
+            datasourceUid: prometheus
+            relativeTimeRange: { from: 60, to: 0 }
+            model:
+              refId: A
+              datasource: { type: prometheus, uid: prometheus }
+              editorMode: code
+              expr: 'sum by (service) (increase(http_requests_total{status=~"401|403"}[1m]))'
+              instant: true
+              range: false
+          - refId: B
+            datasourceUid: __expr__
+            relativeTimeRange: { from: 0, to: 0 }
+            model:
+              refId: B
+              datasource: { type: __expr__, uid: __expr__ }
+              type: threshold
+              expression: A
+              conditions:
+                - type: query
+                  evaluator: { type: gt, params: [10] }
+                  operator: { type: and }
+                  query: { params: [] }
+                  reducer: { type: last, params: [] }
+        for: 0s
+        keepFiringFor: 0s
+        noDataState: NoData
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: critical
+          project: fintech
+          incident_type: seguridad
+        annotations:
+          summary: 'Incidente de seguridad en {{ $labels.service }}.'
+          description: Se detectó un incremento de errores de autenticación o autorización HTTP 401/403 durante la ventana del último minuto.
+          valor: '{{ with $values.A }}{{ printf "%.2f" .Value }}{{ else }}N/D{{ end }}'
+          umbral: Más de 10 respuestas HTTP 401/403 en 1 minuto.

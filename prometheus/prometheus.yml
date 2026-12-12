@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4500ms
+  evaluation_interval: 10s
+
+storage:
+  tsdb:
+    retention:
+      time: 7d
+
+scrape_configs:
+  - job_name: servicio-identidad
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["servicio-identidad:5000"]
+
+  - job_name: api-transacciones
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api-transacciones:5001"]

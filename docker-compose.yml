@@ -1,0 +1,99 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configura POSTGRES_PASSWORD}
+      IDENTIDAD_DB_PASSWORD: ${IDENTIDAD_DB_PASSWORD:?Configura IDENTIDAD_DB_PASSWORD}
+      TRANSACCIONES_DB_PASSWORD: ${TRANSACCIONES_DB_PASSWORD:?Configura TRANSACCIONES_DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  servicio-identidad:
+    build: ./servicio-identidad
+    image: fintech-identidad:db
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: identidad_db
+      DB_USER: identidad_app
+      DB_PASSWORD: ${IDENTIDAD_DB_PASSWORD:?Configura IDENTIDAD_DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?Configura JWT_SECRET}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:?Configura JWT_ALGORITHM}
+      JWT_EXPIRATION_MINUTES: ${JWT_EXPIRATION_MINUTES:?Configura JWT_EXPIRATION_MINUTES}
+      TEST_ADMIN_USERNAME: ${TEST_ADMIN_USERNAME:?Configura TEST_ADMIN_USERNAME}
+      TEST_ADMIN_PASSWORD: ${TEST_ADMIN_PASSWORD:?Configura TEST_ADMIN_PASSWORD}
+      TEST_CLIENTE_USERNAME: ${TEST_CLIENTE_USERNAME:?Configura TEST_CLIENTE_USERNAME}
+      TEST_CLIENTE_PASSWORD: ${TEST_CLIENTE_PASSWORD:?Configura TEST_CLIENTE_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5000/health', timeout=8).close()"]
+      interval: 10s
+      timeout: 9s
+      retries: 5
+
+  api-transacciones:
+    build: ./api-transacciones
+    image: fintech-transacciones:db
+    ports:
+      - "127.0.0.1:5001:5001"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: transacciones_db
+      DB_USER: transacciones_app
+      DB_PASSWORD: ${TRANSACCIONES_DB_PASSWORD:?Configura TRANSACCIONES_DB_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?Configura JWT_SECRET}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:?Configura JWT_ALGORITHM}
+      TEST_ADMIN_USERNAME: ${TEST_ADMIN_USERNAME:?Configura TEST_ADMIN_USERNAME}
+      TEST_CLIENTE_USERNAME: ${TEST_CLIENTE_USERNAME:?Configura TEST_CLIENTE_USERNAME}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:5001/health', timeout=8).close()"]
+      interval: 10s
+      timeout: 9s
+      retries: 5
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.4.0
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER:?Configura GF_SECURITY_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:?Configura GF_SECURITY_ADMIN_PASSWORD}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  prometheus_data:
+  grafana_data:
