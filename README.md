@@ -1,6 +1,6 @@
 # Sistema Distribuido con Identidad JWT y Alertas Automáticas de Incidentes en AWS
 
-Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 7**, Grafana OSS aprovisiona el dashboard **Fintech - Observabilidad RED** y dos reglas automáticas de alerta a partir de archivos versionados. La entrega a Telegram se configura manualmente en Grafana. El script automatizado de simulación y el despliegue en AWS siguen pendientes.
+Proyecto académico que simula una fintech con dos microservicios independientes. En la **etapa 8**, un simulador interactivo automatiza la demostración local del flujo JWT, los incidentes y la latencia. Grafana OSS aprovisiona el dashboard RED y las dos reglas de alerta; la entrega a Telegram se configura manualmente. El despliegue en AWS y la validación final siguen pendientes.
 
 ## Tecnologías seleccionadas
 
@@ -12,7 +12,7 @@ Proyecto académico que simula una fintech con dos microservicios independientes
 - **Docker y Docker Compose** para ejecutar el sistema. El destino final será **Amazon EC2 con Ubuntu Server**.
 - **Git y GitHub** para el control de versiones.
 
-## Arquitectura de la etapa 7
+## Arquitectura de la etapa 8
 
 Los cinco contenedores se comunican por la red de Compose. Los puertos publicados solo son accesibles desde el host local.
 
@@ -49,7 +49,9 @@ Las columnas son obligatorias. Cada rol de aplicación solo puede conectarse a s
 │   ├── provisioning/dashboards/dashboards.yml
 │   ├── provisioning/alerting/rules.yml
 │   └── dashboards/fintech-red.json
-└── scripts/               # Scripts de simulación de incidentes
+└── scripts/
+    ├── simular_incidentes.py
+    └── test_simulador.py
 ```
 
 Los directorios reservados contienen un `.gitkeep` para que Git pueda conservarlos mientras estén vacíos.
@@ -315,6 +317,53 @@ try {
 ```
 
 Tras cada ráfaga, comprueba **Firing** en Grafana después de la siguiente recolección y evaluación. Deja de enviar peticiones y espera a que los errores salgan de la ventana de un minuto. La instancia debe volver a **Normal**; si Telegram está configurado, verifica **FIRING** y después **RESOLVED**, teniendo en cuenta los tiempos de agrupación. La prueba de un Contact Point por sí sola no comprueba el enrutamiento de una alerta real.
+
+## Simulador interactivo de incidentes
+
+El simulador de la etapa 8 reproduce la demostración del laboratorio y comprueba los umbrales y la recuperación mediante Prometheus. Requiere **Python 3.11**, una terminal interactiva y el sistema Compose activo. Usa solo la biblioteca estándar y las URLs locales de Identidad (`127.0.0.1:5000`), Transacciones (`127.0.0.1:5001`) y Prometheus (`127.0.0.1:9090`). En el futuro, se ejecutará desde la sesión SSH de la instancia EC2 con esas mismas URLs locales.
+
+Desde la raíz del repositorio en Windows:
+
+```powershell
+py -3.11 scripts/simular_incidentes.py
+py -3.11 -m unittest discover -s scripts -p test_simulador.py -v
+```
+
+En Ubuntu, con Python 3.11 disponible:
+
+```bash
+python3.11 scripts/simular_incidentes.py
+python3.11 -m unittest discover -s scripts -p test_simulador.py -v
+```
+
+| Opción | Escenario | Resultado esperado |
+| --- | --- | --- |
+| `1` | Flujo normal: login y verificación del cliente, seguidos de un pago de USD 50.00. | HTTP `200` en los tres pasos; se muestra el UUID del pago. |
+| `2` | Seguridad: 15 pagos rechazados usando una copia del JWT con firma inválida, más una llamada independiente con un JWT válido de cliente a `/api/error`. | 15 respuestas `401` y una `403`; incremento **mayor que 10**, pago válido `200` y recuperación a cero. |
+| `3` | Operativo: ocho llamadas a `/api/error` con un JWT de administrador verificado. | Ocho respuestas `500` simuladas, incremento **mayor que 5**, pago válido `200` y recuperación a cero. |
+| `4` | Latencia: una petición a `/api/lento`, 10 s de espera y cinco peticiones adicionales secuenciales, separadas por 2 s. | Seis respuestas `200` y un promedio medido por el cliente. Este no es el p95 de Prometheus y no hay una regla de alerta por latencia. |
+| `5` | Demostración completa: ejecuta las opciones 1 a 4 en orden y presenta un resumen. | Se detiene con un resumen parcial si falla un escenario, incluida la recuperación de cualquiera de los incidentes. |
+| `0` | Salir. | Finaliza sin detener contenedores. |
+
+Las cuentas de prueba proponen los nombres `cliente` y `admin`, que pueden cambiarse en el menú. Las contraseñas se introducen sin eco mediante `getpass`; el simulador no lee `.env` y conserva las credenciales y los JWT solo en memoria. Aborta con `Ctrl+C` si necesitas interrumpir la demostración. No compartas contraseñas ni JWT. **Cada pago válido queda registrado en PostgreSQL como dato de laboratorio**, incluidos los pagos de recuperación. Si se pierde la respuesta de un pago, el simulador no lo reintenta automáticamente.
+
+### Cómo se comprueban los incidentes
+
+Antes de cada escenario se verifica que ambos `/health` respondan `200 UP`. Antes de una ráfaga, también se comprueba que los dos targets estén `UP`, que la última recolección no tenga más de 15 s, que haya al menos 10 scrapes exitosos por target en el último minuto y que la métrica del incidente esté en cero. Si la métrica sigue por encima de cero por tráfico anterior, se espera hasta 120 s antes de cancelar el inicio.
+
+El script ejecuta estas consultas instantáneas en `/api/v1/query`:
+
+```promql
+up{job=~"servicio-identidad|api-transacciones"}
+time() - timestamp(up{job=~"servicio-identidad|api-transacciones"})
+sum_over_time(up{job=~"servicio-identidad|api-transacciones"}[1m])
+sum by (service) (increase(http_requests_total{status=~"401|403"}[1m]))
+sum by (service) (increase(http_requests_total{service="api-transacciones",status="500"}[1m]))
+```
+
+El simulador selecciona `service="api-transacciones"` en las consultas de incidentes. Cada ráfaga debe terminar en menos de 60 s. Después consulta cada 5 s: hasta **45 s** para observar que se superó el umbral y, tras el pago posterior, hasta **120 s** para observar un cero real. Una serie ausente, un `NaN` o un fallo de recolección no cuentan como recuperación. `increase()` estima los incrementos de la ventana móvil; no es necesario reiniciar los contadores. El resumen indica las respuestas observadas, los máximos durante la detección y recuperación, las comprobaciones pendientes y la duración total.
+
+Las pruebas unitarias usan mocks y no requieren Docker, credenciales ni conexión. Al ejecutar la demostración real, verifica **FIRING** y **RESOLVED** en el chat privado de Telegram y contrástalos con las horas mostradas en la terminal. El simulador comprueba métricas; no consulta el estado interno de Grafana ni confirma la entrega de mensajes.
 
 ## Variables de entorno y Docker Compose
 
