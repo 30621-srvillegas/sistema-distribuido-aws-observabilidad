@@ -226,10 +226,138 @@ La condición Threshold aplica `IS ABOVE` al valor sin redondear. Conserva `serv
 
 ### Configuración manual por instalación
 
-1. Abre el contacto oficial **@BotFather**, ejecuta `/newbot` y elige un usuario terminado en `bot`. Guarda el token de forma privada.
-2. Añade el bot a un **grupo privado** con permiso para enviar mensajes. Abre el grupo en [Telegram Web A](https://web.telegram.org/a/) y copia el identificador numérico tras `#` en la URL, con su signo y prefijo completos. Ese es el **Chat ID**.
-3. En **Alerting → Notification configuration → Contact points**, crea **Telegram - Fintech** con la integración **Telegram**. Introduce el token y el Chat ID solo en ese formulario. Deja desactivada la opción **Disable resolved message**, usa **Test** y guarda el contacto.
-4. En **Notification templates**, crea un grupo y pega esta plantilla:
+Realiza los pasos de Telegram en el navegador y ejecuta los bloques de PowerShell en Windows, en orden y en la misma sesión, con acceso a Internet. Si el laboratorio está en EC2, estos comandos se ejecutan en el equipo administrador, fuera de la sesión SSH. Los nombres e identificadores de ejemplo son ficticios; sustitúyelos por los de tu instalación.
+
+#### 12.1. Crear el bot de Telegram y obtener el token
+
+1. Inicia sesión en [Telegram Web](https://web.telegram.org/k/) o en la aplicación de Telegram.
+2. Busca el contacto oficial y verificado [@BotFather](https://t.me/BotFather) y abre la conversación.
+3. Presiona **Start** o envía `/start` para iniciar la conversación. Después, envía `/newbot`.
+4. Cuando BotFather solicite el nombre visible del bot, introduce un nombre descriptivo, por ejemplo, `Fintech AWS Observabilidad`.
+5. Cuando solicite el nombre de usuario (*username*), introduce uno único terminado en `bot`, por ejemplo, `FintechObservabilidad2026_bot`. Si ya está ocupado, elige otro.
+6. BotFather confirmará la creación del bot y proporcionará un enlace para acceder a él y un **HTTP API Token**. Copia el token completo, incluido el signo `:` que separa sus dos partes. Este token autentica al bot ante la API de Telegram; no es el nombre de usuario ni el Chat ID.
+
+Guarda el token de forma privada. No lo incluyas en el código fuente, `.env.example`, capturas del informe ni commits. Si se expone, ejecuta `/revoke` en BotFather, selecciona el bot y utiliza el nuevo token que se genere. No es necesario crear otro bot ni otro grupo.
+
+#### 12.2. Crear el grupo y obtener el Chat ID
+
+1. En Telegram Web, utiliza el botón de nuevo chat (icono de lápiz) y selecciona **New Group**.
+2. Busca el username del bot recién creado y añádelo como miembro. Asigna al grupo el nombre `Fintech - SRE y SecOps`, finaliza su creación y conserva el tipo de grupo **privado**, sin un enlace público. Comprueba que el bot figure entre los miembros y tenga permiso para enviar mensajes; no necesita ser administrador para este procedimiento.
+3. Desde tu cuenta de Telegram, dentro del grupo, envía `/start@FintechObservabilidad2026_bot`, sustituyendo el username de ejemplo por el real, sin repetir el signo `@`. Este comando dirigido al bot se recibe incluso con el modo de privacidad activado. No es necesario que el bot responda: Grafana se encargará de enviar las notificaciones.
+4. Desde PowerShell, verifica el token mediante `getMe`. Introduce el token completo cuando se solicite; el siguiente bloque no lo muestra en pantalla ni lo escribe literalmente en el historial de comandos:
+
+```powershell
+# Formato ilustrativo, no válido: 1234567890:TOKEN_FICTICIO_NO_VALIDO
+$TokenSeguro = Read-Host "Introduce el token del bot" -AsSecureString
+$BotToken = [System.Net.NetworkCredential]::new("", $TokenSeguro).Password
+$BaseURL = "https://api.telegram.org/bot$BotToken"
+
+$Bot = Invoke-RestMethod -Uri "$BaseURL/getMe" -Method Get -ErrorAction Stop
+$Bot | Select-Object ok
+$Bot.result | Format-Table id, first_name, username
+```
+
+`ok` debe ser `True` y `result.username` debe coincidir con el bot añadido al grupo. Una respuesta `401 Unauthorized` indica que debes revisar o renovar el token; un `404 Not Found` también puede indicar un token incompleto o una URL mal formada. El `id` devuelto por `getMe` identifica al bot, **no al grupo**.
+
+Consulta las actualizaciones recibidas por el bot mediante `getUpdates`. El bloque incluye mensajes y cambios de pertenencia del bot al grupo:
+
+```powershell
+$Response = Invoke-RestMethod -Uri "$BaseURL/getUpdates" `
+    -Method Post `
+    -Body @{
+        timeout = 5
+        allowed_updates = '["message","my_chat_member"]'
+    } `
+    -ErrorAction Stop
+
+$Response | Select-Object ok
+$Chats = @($Response.result | ForEach-Object {
+    if ($_.message) { $_.message.chat }
+    elseif ($_.my_chat_member) { $_.my_chat_member.chat }
+} | Where-Object {
+    $_.type -in @("group", "supergroup")
+} | Sort-Object id -Unique)
+
+$Chats | Format-Table id, title, type
+```
+
+Identifica la fila del grupo `Fintech - SRE y SecOps` y copia su campo `id`, incluido el signo negativo y todos sus dígitos. Por ejemplo, `-1234567890` para un grupo o `-1001234567890` para un supergrupo son valores ficticios: utiliza siempre el valor exacto devuelto por la API, sin convertirlo a un entero de 32 bits ni agregar o quitar prefijos.
+
+**Si `getUpdates` devuelve `ok: True` y `result: []`, o no aparece el grupo:**
+
+1. Confirma con `getMe` que consultas el bot correcto y revisa que siga siendo miembro del grupo.
+2. Envía nuevamente `/start@NombreDelBot` desde tu cuenta, dentro del grupo y después de ejecutar la consulta anterior; usa el username real obtenido con `getMe`. Repite el bloque de `getUpdates`. Un mensaje de texto sin mencionar al bot puede no llegar con el modo de privacidad activado; no es necesario desactivarlo.
+3. Detén otros programas que estén consumiendo `getUpdates` con ese mismo bot y vuelve a enviar el comando. La API devuelve actualizaciones pendientes, no el historial completo del grupo, y las conserva como máximo 24 horas.
+4. Si el bot se reutilizó y la consulta presenta un conflicto por un webhook activo, compruébalo en la misma sesión:
+
+```powershell
+$Webhook = Invoke-RestMethod -Uri "$BaseURL/getWebhookInfo" -ErrorAction Stop
+$WebhookActivo = -not [string]::IsNullOrWhiteSpace($Webhook.result.url)
+[PSCustomObject]@{
+    WebhookActivo = $WebhookActivo
+    ActualizacionesPendientes = $Webhook.result.pending_update_count
+} | Format-List
+```
+
+Un webhook activo impide usar `getUpdates`. Solo si el bot es exclusivo de este laboratorio, ejecuta el siguiente bloque para retirarlo sin descartar actualizaciones pendientes. Si pertenece a otra integración, crea un bot independiente con BotFather.
+
+```powershell
+if ($WebhookActivo) {
+    Invoke-RestMethod -Uri "$BaseURL/deleteWebhook" `
+        -Method Post `
+        -Body @{ drop_pending_updates = "false" } `
+        -ErrorAction Stop | Select-Object ok, result
+}
+```
+
+Después, envía de nuevo el comando dirigido al bot y repite `getUpdates`. La integración de Telegram de Grafana envía mensajes mediante la API y no requiere configurar un webhook. Consulta las [preguntas frecuentes sobre bots de Telegram](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get) para el comportamiento del modo de privacidad y la recepción de actualizaciones.
+
+**Alternativa desde Telegram Web:** abre el grupo en [Telegram Web A](https://web.telegram.org/a/) y revisa la barra de direcciones. Si aparece una URL como `https://web.telegram.org/a/#-1234567890` (ejemplo ficticio), copia el número posterior a `#`, con su signo y todos sus dígitos. El formato puede variar entre clientes; considera ese número un candidato y verifícalo mediante `getChat` y `sendMessage`, como se indica a continuación. Si no coincide con el grupo, utiliza el `message.chat.id` devuelto por `getUpdates`.
+
+#### 12.3. Verificar el envío de mensajes
+
+En la misma sesión de PowerShell, introduce el Chat ID obtenido y confirma mediante `getChat` que corresponde al grupo previsto. Conserva el identificador como cadena de texto:
+
+```powershell
+$ChatId = Read-Host "Introduce el Chat ID completo (ejemplo ficticio: -1234567890)"
+
+$Chat = Invoke-RestMethod -Uri "$BaseURL/getChat" `
+    -Method Post `
+    -Body @{ chat_id = $ChatId } `
+    -ErrorAction Stop
+
+$Chat | Select-Object ok
+$Chat.result | Format-Table id, title, type
+```
+
+Comprueba `ok: True`, el título `Fintech - SRE y SecOps` y el tipo `group` o `supergroup` antes de enviar la prueba:
+
+```powershell
+$Prueba = Invoke-RestMethod -Uri "$BaseURL/sendMessage" `
+    -Method Post `
+    -Body @{
+        chat_id = $ChatId
+        text = "Prueba exitosa - Sistema Distribuido AWS + Grafana + Telegram"
+    } `
+    -ErrorAction Stop
+
+$Prueba | Select-Object ok
+$Prueba.result.chat | Format-Table id, title, type
+
+Remove-Variable TokenSeguro,BotToken,BaseURL -ErrorAction SilentlyContinue
+```
+
+Si `ok` es `True` y el mensaje aparece en el grupo correcto, el token, el Chat ID y el permiso de envío están verificados. Ante `400 Bad Request: chat not found`, revisa el identificador completo y que el bot pertenezca al grupo; ante `403 Forbidden`, comprueba que no haya sido expulsado o restringido. Esta prueba confirma la comunicación con Telegram desde el equipo administrador; la prueba del contacto en Grafana comprobará el envío desde EC2. No compartas errores que incluyan la URL completa con el token.
+
+Consulta la documentación de la [API de bots de Telegram](https://core.telegram.org/bots/api) para más detalles sobre `getMe`, `getUpdates`, `getWebhookInfo`, `deleteWebhook`, `getChat` y `sendMessage`.
+
+#### 12.4. Configurar el punto de contacto y la plantilla en Grafana
+
+1. Accede a Grafana en `http://127.0.0.1:3000`, mediante el túnel SSH de la [sección 14](#14-despliegue-en-aws-ec2) si trabajas en EC2. En **Alerting → Notification configuration → Contact points**, selecciona **New contact point** o **Add contact point**, según la interfaz.
+2. Introduce `Telegram - Fintech` como nombre y selecciona **Telegram** como integración.
+3. Introduce el token vigente en **BOT API Token** y el identificador verificado del grupo en **Chat ID**. Deja la URL de la API predeterminada y el campo **Message Thread ID** vacío para un grupo sin temas específicos.
+4. En **Notification settings**, deja desactivada la opción **Disable resolved message** para recibir las notificaciones de recuperación. Usa **Test → Send test notification**, comprueba que el mensaje llegue al grupo y guarda el contacto con **Save contact point**.
+5. En la pestaña **Templates** (Notification templates), crea un grupo, por ejemplo `fintech-telegram`, pega la plantilla existente que se muestra a continuación y guarda el grupo. El nombre que invoca el mensaje es `fintech.telegram.message`:
 
 ```gotemplate
 {{ define "fintech.telegram.message" -}}
@@ -245,18 +373,43 @@ Umbral: {{ or (index .Annotations "umbral") "N/D" }}
 {{ end }}
 ```
 
-En **Optional settings** del contacto, elige **Parse Mode: None** y escribe `{{ template "fintech.telegram.message" . }}` en **Message**. Guarda y verifica el contacto con **Test**; la alerta de prueba puede mostrar `N/D`.
+Vuelve a editar **Telegram - Fintech**. En **Optional settings**, elige **Parse Mode: None** para enviar texto sin interpretación de HTML o Markdown. En **Message** (o **Edit Message → Enter custom message**), escribe únicamente:
 
-En **Notification policies**, crea una política hija con los matchers `severity = critical` y `project = fintech`, y selecciona **Telegram - Fintech**. Activa **Override grouping** y **Override general timings**:
+```gotemplate
+{{ template "fintech.telegram.message" . }}
+```
+
+Comprueba nuevamente que **Disable resolved message** permanezca desactivado. Guarda y verifica el contacto con **Test → Send test notification**; la alerta de prueba puede mostrar `N/D` porque no contiene todas las etiquetas y anotaciones de las reglas reales.
+
+La [guía oficial de Telegram para Grafana](https://grafana.com/docs/grafana/latest/alerting/configure-notifications/manage-contact-points/integrations/configure-telegram/) describe la creación y prueba del contacto. Si la prueba desde PowerShell funciona y la de Grafana falla, revisa el token y el Chat ID guardados, la plantilla y el acceso HTTPS saliente desde EC2 a `api.telegram.org`.
+
+#### 12.5. Configurar la política de notificaciones
+
+1. Abre **Alerting → Notification configuration → Notification policies** y utiliza el Alertmanager de Grafana si aparece un selector.
+2. Dentro de **Default policy**, selecciona **Add route** para agregar una ruta hija al árbol existente. En interfaces que utilicen otra denominación, la acción equivalente es **New child policy**. No crees un nuevo árbol con **New notification policy**.
+3. Agrega ambos matchers con el operador de igualdad `=` y selecciona **Telegram - Fintech** como **Contact point**. Los dos matchers deben cumplirse en la misma alerta.
+4. Activa **Override grouping** y **Override general timings** y configura exactamente estos valores:
 
 | Opción | Valor |
 | --- | --- |
+| Contact point | `Telegram - Fintech` |
+| Matcher de proyecto | `project = fintech` |
+| Matcher de severidad | `severity = critical` |
 | Group by | `alertname`, `service` |
 | Group wait | `5s` |
 | Group interval | `30s` |
 | Repeat interval | `5m` |
 
-Comprueba que ninguna política hermana anterior capture los incidentes y que las reglas se evalúen en **Alerting → Alert rules → Fintech → fintech-incidentes**. **Test** verifica el destino; la demostración verifica el flujo completo. En cada instalación, local o en EC2, el contacto, la plantilla y la política se configuran manualmente en Grafana.
+Guarda la ruta con **Save policy** y comprueba que aparezca como hija de **Default policy**. Revisa que ninguna política hermana anterior capture los incidentes antes de esta ruta y que no haya silencios ni intervalos de desactivación que impidan las pruebas. La [documentación de políticas de Grafana](https://grafana.com/docs/grafana/latest/alerting/configure-notifications/create-notification-policy/) explica el enrutamiento y la herencia de opciones.
+
+#### 12.6. Comprobar las notificaciones FIRING y RESOLVED
+
+1. Confirma que los targets de Prometheus estén `UP` y que las reglas se evalúen en **Alerting → Alert rules → Fintech → fintech-incidentes**.
+2. Ejecuta el simulador en el entorno donde corre el laboratorio, mediante el comando correspondiente de la [sección 13](#13-simulador-automatizado), y selecciona la opción `5` para la demostración completa. También puedes ejecutar por separado las opciones `2` (seguridad) y `3` (operativo), esperando la recuperación de cada incidente.
+3. Durante cada ráfaga, comprueba en Grafana la transición de la instancia a **Firing** y en Telegram el mensaje **FIRING**, con el nombre de la alerta, la severidad `critical`, el servicio `api-transacciones`, la descripción, el valor y el umbral definidos en la plantilla.
+4. Al finalizar la ráfaga, conserva los servicios y la recolección activos. Cuando los errores salgan de la ventana de un minuto y el valor vuelva al umbral o por debajo, verifica la recuperación en Grafana y la recepción de **RESOLVED** para la misma alerta y servicio. Considera la evaluación cada `10s` y los tiempos de agrupación de la política; el cierre no se notifica necesariamente de inmediato.
+
+El botón **Test** comprueba el destino y la plantilla, pero no valida los matchers ni la evaluación de las reglas. Si llega **FIRING** y falta **RESOLVED**, comprueba la recuperación real, espera el intervalo de agrupación y revisa que **Disable resolved message** siga desactivado. En cada instalación, local o en EC2, el contacto, la plantilla y la política se configuran manualmente en Grafana.
 
 ## 13. Simulador automatizado
 
